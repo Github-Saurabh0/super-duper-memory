@@ -5550,4 +5550,152 @@ class BankingServiceRollbackTest {
         assertEquals(1000.0, sourceAccount.getBalance(), 0.001);
         assertEquals(500.0, targetAccount.getBalance(), 0.001);
     }
+
+    @Test
+    void transferSecondBalanceUpdateSqlFailureAndRollbackFailureShouldPreserveOriginalExceptionAndRestoreBalances() {
+        SQLException updateFailure = new SQLException("Second balance update SQL failure");
+
+        SQLException rollbackFailure = new SQLException("Rollback failure");
+
+        AtomicBoolean firstUpdateCalled = new AtomicBoolean(false);
+        AtomicBoolean secondUpdateCalled = new AtomicBoolean(false);
+        AtomicBoolean transactionSaveCalled = new AtomicBoolean(false);
+        AtomicBoolean commitCalled = new AtomicBoolean(false);
+        AtomicBoolean rollbackCalled = new AtomicBoolean(false);
+        AtomicBoolean closeCalled = new AtomicBoolean(false);
+        AtomicBoolean auditCalled = new AtomicBoolean(false);
+
+        Connection connection = (Connection) Proxy.newProxyInstance(
+                Connection.class.getClassLoader(),
+                new Class<?>[] { Connection.class },
+                (proxy, method, args) -> {
+                    switch (method.getName()) {
+                        case "setAutoCommit":
+                            return null;
+
+                        case "commit":
+                            commitCalled.set(true);
+                            return null;
+
+                        case "rollback":
+                            rollbackCalled.set(true);
+                            throw rollbackFailure;
+
+                        case "close":
+                            closeCalled.set(true);
+                            return null;
+
+                        case "isClosed":
+                            return closeCalled.get();
+
+                        case "isWrapperFor":
+                            return false;
+
+                        case "unwrap":
+                            throw new SQLException("Not a wrapper");
+
+                        case "toString":
+                            return "TestConnection";
+
+                        default:
+                            throw new UnsupportedOperationException(
+                                    "Unexpected Connection call: "
+                                            + method.getName());
+                    }
+                });
+
+        Customer customer = new Customer(
+                1L,
+                "Test User",
+                "test@example.com",
+                "123");
+
+        SavingsAccount sourceAccount = new SavingsAccount(
+                100L,
+                customer,
+                1000);
+
+        SavingsAccount targetAccount = new SavingsAccount(
+                200L,
+                customer,
+                500);
+
+        ConnectionProvider provider = () -> connection;
+
+        AccountRepository accountRepository = new AccountRepository() {
+            @Override
+            public void updateBalance(
+                    Connection conn,
+                    Long accountNumber,
+                    java.math.BigDecimal balance) throws SQLException {
+
+                assertSame(connection, conn);
+
+                if (accountNumber.equals(100L)) {
+                    firstUpdateCalled.set(true);
+                    return;
+                }
+
+                if (accountNumber.equals(200L)) {
+                    secondUpdateCalled.set(true);
+                    throw updateFailure;
+                }
+            }
+        };
+
+        TransactionRepository transactionRepository = new TransactionRepository() {
+            @Override
+            public void save(
+                    Connection conn,
+                    com.saurabh.banking.transaction.Transaction tx) {
+
+                transactionSaveCalled.set(true);
+            }
+        };
+
+        AuditLogger auditLogger = new AuditLogger() {
+            @Override
+            public void log(String event) {
+                auditCalled.set(true);
+            }
+        };
+
+        BankingService service = new BankingService(
+                auditLogger,
+                transactionRepository,
+                accountRepository,
+                provider);
+
+        IllegalStateException exception = assertThrows(
+                IllegalStateException.class,
+                () -> service.transfer(
+                        sourceAccount,
+                        targetAccount,
+                        200,
+                        "Test transfer"));
+
+        assertEquals(
+                "Database transaction failed",
+                exception.getMessage());
+
+        assertSame(updateFailure, exception.getCause());
+
+        assertArrayEquals(
+                new Throwable[] { rollbackFailure },
+                updateFailure.getSuppressed());
+
+        assertTrue(firstUpdateCalled.get());
+        assertTrue(secondUpdateCalled.get());
+
+        assertFalse(transactionSaveCalled.get());
+        assertFalse(commitCalled.get());
+
+        assertTrue(rollbackCalled.get());
+        assertTrue(closeCalled.get());
+
+        assertFalse(auditCalled.get());
+
+        assertEquals(1000.0, sourceAccount.getBalance(), 0.001);
+        assertEquals(500.0, targetAccount.getBalance(), 0.001);
+    }
 }
