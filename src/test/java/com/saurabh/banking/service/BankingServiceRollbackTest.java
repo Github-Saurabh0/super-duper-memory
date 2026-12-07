@@ -7,11 +7,14 @@ import com.saurabh.banking.audit.AuditLogger;
 import com.saurabh.banking.customer.Customer;
 import com.saurabh.banking.repository.AccountRepository;
 import com.saurabh.banking.repository.TransactionRepository;
+import com.saurabh.banking.transaction.Transaction;
+
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Proxy;
+import java.math.BigDecimal;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -5834,4 +5837,128 @@ class BankingServiceRollbackTest {
         assertEquals(1000.0, sourceAccount.getBalance(), 0.001);
         assertEquals(500.0, targetAccount.getBalance(), 0.001);
     }
+
+    @Test
+    void transferAuditRuntimeFailureAfterCommitShouldPreserveBalancesAndCommittedTransaction() {
+
+        RuntimeException auditFailure = new RuntimeException("Audit logging runtime failure");
+
+        AtomicBoolean firstBalanceUpdateCalled = new AtomicBoolean(false);
+        AtomicBoolean secondBalanceUpdateCalled = new AtomicBoolean(false);
+        AtomicBoolean transactionSaveCalled = new AtomicBoolean(false);
+        AtomicBoolean commitCalled = new AtomicBoolean(false);
+        AtomicBoolean rollbackCalled = new AtomicBoolean(false);
+        AtomicBoolean closeCalled = new AtomicBoolean(false);
+        AtomicBoolean auditCalled = new AtomicBoolean(false);
+
+        Connection connection = (Connection) Proxy.newProxyInstance(
+                Connection.class.getClassLoader(),
+                new Class<?>[] { Connection.class },
+                (proxy, method, args) -> {
+                    switch (method.getName()) {
+                        case "setAutoCommit":
+                            return null;
+                        case "commit":
+                            commitCalled.set(true);
+                            return null;
+                        case "rollback":
+                            rollbackCalled.set(true);
+                            return null;
+                        case "close":
+                            closeCalled.set(true);
+                            return null;
+                        case "isClosed":
+                            return closeCalled.get();
+                        case "isWrapperFor":
+                            return false;
+                        case "unwrap":
+                            throw new SQLException("Not a wrapper");
+                        case "toString":
+                            return "TestConnection";
+                        default:
+                            throw new UnsupportedOperationException(
+                                    method.getName());
+                    }
+                });
+
+        ConnectionProvider provider = () -> connection;
+
+        Customer customer = new Customer(
+                1L, "Test User", "test@example.com", "123");
+
+        SavingsAccount sourceAccount = new SavingsAccount(100L, customer, 1000);
+
+        SavingsAccount targetAccount = new SavingsAccount(200L, customer, 500);
+
+        AccountRepository accountRepository = new AccountRepository() {
+            @Override
+            public void updateBalance(
+                    Connection conn,
+                    Long accountNumber,
+                    BigDecimal balance) {
+                assertSame(connection, conn);
+
+                if (accountNumber.equals(100L)) {
+                    firstBalanceUpdateCalled.set(true);
+                }
+
+                if (accountNumber.equals(200L)) {
+                    secondBalanceUpdateCalled.set(true);
+                }
+            }
+        };
+
+        TransactionRepository transactionRepository = new TransactionRepository() {
+            @Override
+            public void save(Connection conn, Transaction tx) {
+                assertSame(connection, conn);
+                transactionSaveCalled.set(true);
+            }
+        };
+
+        AuditLogger auditLogger = new AuditLogger() {
+            @Override
+            public void log(String event) {
+                auditCalled.set(true);
+                throw auditFailure;
+            }
+        };
+
+        BankingService service = new BankingService(
+                auditLogger,
+                transactionRepository,
+                accountRepository,
+                provider);
+
+        RuntimeException thrown = assertThrows(
+                RuntimeException.class,
+                () -> service.transfer(
+                        sourceAccount,
+                        targetAccount,
+                        200,
+                        "Test transfer"));
+
+        assertSame(auditFailure, thrown);
+
+        assertTrue(firstBalanceUpdateCalled.get());
+        assertTrue(secondBalanceUpdateCalled.get());
+        assertTrue(transactionSaveCalled.get());
+
+        assertTrue(commitCalled.get());
+        assertFalse(rollbackCalled.get());
+        assertTrue(closeCalled.get());
+
+        assertTrue(auditCalled.get());
+
+        assertEquals(
+                800.0,
+                sourceAccount.getBalance(),
+                0.001);
+
+        assertEquals(
+                700.0,
+                targetAccount.getBalance(),
+                0.001);
+    }
+
 }
