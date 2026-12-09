@@ -9,3 +9,4 @@ public interface ConnectionProvider {
 
     Connection getConnection() throws SQLException;
 }
+
