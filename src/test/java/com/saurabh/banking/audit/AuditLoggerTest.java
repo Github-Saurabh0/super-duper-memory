@@ -36,10 +36,8 @@ class AuditLoggerTest {
                 WHERE event_text LIKE ?
                 """;
 
-        try (Connection connection =
-                     DatabaseConnection.getConnection();
-             PreparedStatement statement =
-                     connection.prepareStatement(sql)) {
+        try (Connection connection = DatabaseConnection.getConnection();
+                PreparedStatement statement = connection.prepareStatement(sql)) {
 
             statement.setString(1, "%" + event + "%");
 
@@ -56,16 +54,14 @@ class AuditLoggerTest {
     void shouldRejectNullEvent() {
         assertThrows(
                 IllegalArgumentException.class,
-                () -> auditLogger.log(null)
-        );
+                () -> auditLogger.log(null));
     }
 
     @Test
     void shouldRejectBlankEvent() {
         assertThrows(
                 IllegalArgumentException.class,
-                () -> auditLogger.log(" ")
-        );
+                () -> auditLogger.log(" "));
     }
 
     private void deleteTestEvent(String event) throws SQLException {
@@ -74,13 +70,39 @@ class AuditLoggerTest {
                 WHERE event_text LIKE ?
                 """;
 
-        try (Connection connection =
-                     DatabaseConnection.getConnection();
-             PreparedStatement statement =
-                     connection.prepareStatement(sql)) {
+        try (Connection connection = DatabaseConnection.getConnection();
+                PreparedStatement statement = connection.prepareStatement(sql)) {
 
             statement.setString(1, "%" + event + "%");
             statement.executeUpdate();
         }
     }
+
+    @Test
+    void shouldRetainEventInMemoryWhenDatabasePersistenceFails() {
+
+        SQLException databaseFailure = new SQLException("Simulated database connection failure");
+
+        AuditLogger logger = new AuditLogger(() -> {
+            throw databaseFailure;
+        });
+
+        String event = "DAY64_DATABASE_FAILURE_TEST";
+
+        IllegalStateException thrown = assertThrows(
+                IllegalStateException.class,
+                () -> logger.log(event));
+
+        assertEquals(
+                "Failed to persist audit event",
+                thrown.getMessage());
+
+        assertSame(databaseFailure, thrown.getCause());
+
+        assertEquals(1, logger.getEvents().size());
+
+        assertTrue(
+                logger.getEvents().get(0).contains(event));
+    }
+
 }
