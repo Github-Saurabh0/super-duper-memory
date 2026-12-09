@@ -1,6 +1,7 @@
 
 package com.saurabh.banking.audit;
 
+import com.saurabh.banking.database.ConnectionProvider;
 import com.saurabh.banking.database.DatabaseConnection;
 
 import java.sql.Connection;
@@ -20,6 +21,22 @@ public class AuditLogger {
     private final CopyOnWriteArrayList<String> events =
             new CopyOnWriteArrayList<>();
 
+    private final ConnectionProvider connectionProvider;
+
+    public AuditLogger() {
+        this(DatabaseConnection::getConnection);
+    }
+
+    public AuditLogger(ConnectionProvider connectionProvider) {
+        if (connectionProvider == null) {
+            throw new IllegalArgumentException(
+                    "Connection provider cannot be null"
+            );
+        }
+
+        this.connectionProvider = connectionProvider;
+    }
+
     public void log(String event) {
         if (event == null || event.isBlank()) {
             throw new IllegalArgumentException(
@@ -30,13 +47,11 @@ public class AuditLogger {
         LocalDateTime timestamp = LocalDateTime.now();
         String message = "[%s] %s".formatted(timestamp, event);
 
-        // Preserve existing in-memory and console logging.
         events.add(message);
         System.out.println(message);
 
-        // Persist the audit event in MySQL.
         try (Connection connection =
-                     DatabaseConnection.getConnection();
+                     connectionProvider.getConnection();
              PreparedStatement statement =
                      connection.prepareStatement(INSERT_SQL)) {
 
