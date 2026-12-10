@@ -9,7 +9,9 @@ import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.time.LocalDateTime;
+import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+
 
 public class AuditLogger {
 
@@ -18,8 +20,7 @@ public class AuditLogger {
             VALUES (?, ?)
             """;
 
-    private final CopyOnWriteArrayList<String> events =
-            new CopyOnWriteArrayList<>();
+    private final CopyOnWriteArrayList<String> events = new CopyOnWriteArrayList<>();
 
     private final ConnectionProvider connectionProvider;
 
@@ -30,8 +31,7 @@ public class AuditLogger {
     public AuditLogger(ConnectionProvider connectionProvider) {
         if (connectionProvider == null) {
             throw new IllegalArgumentException(
-                    "Connection provider cannot be null"
-            );
+                    "Connection provider cannot be null");
         }
 
         this.connectionProvider = connectionProvider;
@@ -40,8 +40,7 @@ public class AuditLogger {
     public void log(String event) {
         if (event == null || event.isBlank()) {
             throw new IllegalArgumentException(
-                    "Audit event cannot be empty"
-            );
+                    "Audit event cannot be empty");
         }
 
         LocalDateTime timestamp = LocalDateTime.now();
@@ -50,26 +49,22 @@ public class AuditLogger {
         events.add(message);
         System.out.println(message);
 
-        try (Connection connection =
-                     connectionProvider.getConnection();
-             PreparedStatement statement =
-                     connection.prepareStatement(INSERT_SQL)) {
+        try (Connection connection = connectionProvider.getConnection();
+                PreparedStatement statement = connection.prepareStatement(INSERT_SQL)) {
 
             statement.setString(1, message);
             statement.setTimestamp(
-                    2, Timestamp.valueOf(timestamp)
-            );
+                    2, Timestamp.valueOf(timestamp));
 
             statement.executeUpdate();
 
         } catch (SQLException e) {
             throw new IllegalStateException(
-                    "Failed to persist audit event", e
-            );
+                    "Failed to persist audit event", e);
         }
     }
 
-    public CopyOnWriteArrayList<String> getEvents() {
-        return events;
+    public List<String> getEvents() {
+        return List.copyOf(events);
     }
 }
