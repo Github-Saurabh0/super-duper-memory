@@ -9,6 +9,7 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -105,4 +106,49 @@ class AuditLoggerTest {
                 logger.getEvents().get(0).contains(event));
     }
 
+    @Test
+    void shouldPreventExternalModificationOfAuditEvents() {
+
+        AuditLogger logger = new AuditLogger(() -> {
+            throw new SQLException("Simulated database failure");
+        });
+
+        assertThrows(
+                IllegalStateException.class,
+                () -> logger.log("DAY65_TEST_EVENT"));
+
+        List<String> events = logger.getEvents();
+
+        assertThrows(
+                UnsupportedOperationException.class,
+                () -> events.add("UNAUTHORIZED_EVENT"));
+
+        assertThrows(
+                UnsupportedOperationException.class,
+                () -> events.remove(0));
+
+        assertEquals(1, logger.getEvents().size());
+        assertTrue(logger.getEvents().get(0).contains("DAY65_TEST_EVENT"));
+    }
+
+    @Test
+    void shouldReturnIndependentSnapshotOfAuditEvents() {
+
+        AuditLogger logger = new AuditLogger(() -> {
+            throw new SQLException("Simulated database failure");
+        });
+
+        assertThrows(
+                IllegalStateException.class,
+                () -> logger.log("DAY65_FIRST_EVENT"));
+
+        List<String> firstSnapshot = logger.getEvents();
+
+        assertThrows(
+                IllegalStateException.class,
+                () -> logger.log("DAY65_SECOND_EVENT"));
+
+        assertEquals(1, firstSnapshot.size());
+        assertEquals(2, logger.getEvents().size());
+    }
 }
