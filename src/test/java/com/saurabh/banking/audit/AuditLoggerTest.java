@@ -4,12 +4,19 @@ package com.saurabh.banking.audit;
 import com.saurabh.banking.database.DatabaseConnection;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-
+import java.util.concurrent.atomic.AtomicReference;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.List;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -151,4 +158,179 @@ class AuditLoggerTest {
         assertEquals(1, firstSnapshot.size());
         assertEquals(2, logger.getEvents().size());
     }
+
+    @Test
+    void shouldHandleConcurrentEventLoggingWithoutLosingOrDuplicatingEvents()
+            throws Exception {
+
+        int threadCount = 10;
+        int eventsPerThread = 20;
+        int expectedEvents = threadCount * eventsPerThread;
+
+        AuditLogger logger = new AuditLogger(() -> {
+            throw new SQLException("Simulated database failure");
+        });
+
+        ExecutorService executor = Executors.newFixedThreadPool(threadCount);
+
+        CountDownLatch ready = new CountDownLatch(threadCount);
+        CountDownLatch start = new CountDownLatch(1);
+
+        try {
+            List<Future<?>> futures = new java.util.ArrayList<>();
+
+            for (int thread = 0; thread < threadCount; thread++) {
+
+                final int threadId = thread;
+
+                futures.add(executor.submit(() -> {
+                    ready.countDown();
+
+                    if (!start.await(5, TimeUnit.SECONDS)) {
+                        throw new IllegalStateException(
+                                "Concurrent test start timed out");
+                    }
+
+                    for (int i = 0; i < eventsPerThread; i++) {
+
+                        String event = "DAY66_THREAD_" + threadId + "_EVENT_" + i;
+
+                        assertThrows(
+                                IllegalStateException.class,
+                                () -> logger.log(event));
+                    }
+
+                    return null;
+                }));
+            }
+
+            assertTrue(
+                    ready.await(5, TimeUnit.SECONDS),
+                    "All threads should be ready");
+
+            start.countDown();
+
+            for (Future<?> future : futures) {
+                future.get(15, TimeUnit.SECONDS);
+            }
+
+        } finally {
+            start.countDown();
+            executor.shutdownNow();
+
+            assertTrue(
+                    executor.awaitTermination(5, TimeUnit.SECONDS),
+                    "Executor should terminate");
+        }
+
+        List<String> events = logger.getEvents();
+
+        assertEquals(expectedEvents, events.size());
+
+        Set<String> uniqueEvents = new HashSet<>(events);
+
+        assertEquals(
+                expectedEvents,
+                uniqueEvents.size(),
+                "No duplicate events should exist");
+    }
+
+    @Test
+    void shouldProvideSafeSnapshotsDuringConcurrentLogging()
+            throws Exception {
+
+        int writerCount = 5;
+        int readerCount = 3;
+        int eventsPerWriter = 20;
+
+        AuditLogger logger = new AuditLogger(() -> {
+            throw new SQLException("Simulated database failure");
+        });
+
+        ExecutorService executor = Executors.newFixedThreadPool(writerCount + readerCount);
+
+        CountDownLatch start = new CountDownLatch(1);
+        CountDownLatch writersDone = new CountDownLatch(writerCount);
+
+        try {
+            List<Future<?>> futures = new java.util.ArrayList<>();
+
+            // Writer tasks
+            for (int writer = 0; writer < writerCount; writer++) {
+                final int writerId = writer;
+
+                futures.add(executor.submit(() -> {
+                    try {
+                        if (!start.await(5, TimeUnit.SECONDS)) {
+                            throw new IllegalStateException(
+                                    "Writer start timed out");
+                        }
+
+                        for (int i = 0; i < eventsPerWriter; i++) {
+                            String event = "DAY66_WRITER_" + writerId + "_EVENT_" + i;
+
+                            assertThrows(
+                                    IllegalStateException.class,
+                                    () -> logger.log(event));
+                        }
+
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError("Writer thread interrupted", e);
+
+                    } finally {
+                        writersDone.countDown();
+                    }
+                }));
+            }
+
+            // Reader tasks
+            for (int reader = 0; reader < readerCount; reader++) {
+                futures.add(executor.submit(() -> {
+                    try {
+                        assertTrue(start.await(5, TimeUnit.SECONDS));
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError("Reader thread interrupted", e);
+                    }
+
+                    int previousSize = 0;
+
+                    do {
+                        List<String> snapshot = logger.getEvents();
+
+                        assertTrue(snapshot.size() >= previousSize);
+                        assertEquals(
+                                snapshot.size(),
+                                new HashSet<>(snapshot).size());
+
+                        assertThrows(
+                                UnsupportedOperationException.class,
+                                () -> snapshot.add("UNAUTHORIZED_EVENT"));
+
+                        previousSize = snapshot.size();
+
+                    } while (writersDone.getCount() > 0);
+                }));
+            }
+
+            start.countDown();
+
+            for (Future<?> future : futures) {
+                future.get(20, TimeUnit.SECONDS);
+            }
+
+        } finally {
+            start.countDown();
+            executor.shutdownNow();
+
+            assertTrue(
+                    executor.awaitTermination(5, TimeUnit.SECONDS));
+        }
+
+        assertEquals(
+                writerCount * eventsPerWriter,
+                logger.getEvents().size());
+    }
+
 }
