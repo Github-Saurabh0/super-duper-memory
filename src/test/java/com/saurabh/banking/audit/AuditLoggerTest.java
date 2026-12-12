@@ -17,6 +17,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -331,6 +333,112 @@ class AuditLoggerTest {
         assertEquals(
                 writerCount * eventsPerWriter,
                 logger.getEvents().size());
+    }
+
+    @Test
+    void shouldIsolateDatabaseFailuresAcrossConcurrentThreads()
+            throws Exception {
+
+        int threadCount = 10;
+        int eventsPerThread = 10;
+        int expectedEvents = threadCount * eventsPerThread;
+
+        AtomicInteger connectionAttempts = new AtomicInteger();
+
+        ConcurrentHashMap<String, SQLException> failures = new ConcurrentHashMap<>();
+
+        AuditLogger logger = new AuditLogger(() -> {
+            connectionAttempts.incrementAndGet();
+
+            throw new SQLException("Simulated concurrent database failure");
+        });
+
+        ExecutorService executor = Executors.newFixedThreadPool(threadCount);
+
+        CountDownLatch ready = new CountDownLatch(threadCount);
+        CountDownLatch start = new CountDownLatch(1);
+
+        try {
+            List<Future<?>> futures = new java.util.ArrayList<>();
+
+            for (int thread = 0; thread < threadCount; thread++) {
+
+                final int threadId = thread;
+
+                futures.add(executor.submit(() -> {
+                    ready.countDown();
+
+                    try {
+                        if (!start.await(5, TimeUnit.SECONDS)) {
+                            throw new IllegalStateException(
+                                    "Concurrent start timed out");
+                        }
+
+                        for (int i = 0; i < eventsPerThread; i++) {
+
+                            String event = "DAY67_THREAD_" + threadId + "_EVENT_" + i;
+
+                            IllegalStateException thrown = assertThrows(
+                                    IllegalStateException.class,
+                                    () -> logger.log(event));
+
+                            assertInstanceOf(
+                                    SQLException.class,
+                                    thrown.getCause());
+
+                            assertEquals(
+                                    "Simulated concurrent database failure",
+                                    thrown.getCause().getMessage());
+
+                            failures.put(
+                                    event,
+                                    (SQLException) thrown.getCause());
+                        }
+
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError(
+                                "Thread interrupted", e);
+                    }
+
+                    return null;
+                }));
+            }
+
+            assertTrue(
+                    ready.await(5, TimeUnit.SECONDS),
+                    "All threads should be ready");
+
+            start.countDown();
+
+            for (Future<?> future : futures) {
+                future.get(20, TimeUnit.SECONDS);
+            }
+
+        } finally {
+            start.countDown();
+            executor.shutdownNow();
+
+            assertTrue(
+                    executor.awaitTermination(5, TimeUnit.SECONDS),
+                    "Executor should terminate");
+        }
+
+        List<String> events = logger.getEvents();
+
+        assertEquals(expectedEvents, events.size());
+        assertEquals(expectedEvents, connectionAttempts.get());
+        assertEquals(expectedEvents, failures.size());
+
+        assertEquals(
+                expectedEvents,
+                new HashSet<>(events).size(),
+                "No event should be lost or duplicated");
+
+        assertEquals(
+                expectedEvents,
+                new HashSet<>(failures.values()).size(),
+                "Each failed attempt should retain its own SQLException");
     }
 
 }
