@@ -441,4 +441,107 @@ class AuditLoggerTest {
                 "Each failed attempt should retain its own SQLException");
     }
 
+    @Test
+    void shouldPreserveEventOrderWithinEachThreadDuringConcurrentLogging()
+            throws Exception {
+
+        int threadCount = 10;
+        int eventsPerThread = 20;
+        int expectedEvents = threadCount * eventsPerThread;
+
+        AuditLogger logger = new AuditLogger(() -> {
+            throw new SQLException("Simulated database failure");
+        });
+
+        ExecutorService executor = Executors.newFixedThreadPool(threadCount);
+
+        CountDownLatch ready = new CountDownLatch(threadCount);
+        CountDownLatch start = new CountDownLatch(1);
+
+        try {
+            List<Future<?>> futures = new java.util.ArrayList<>();
+
+            for (int thread = 0; thread < threadCount; thread++) {
+                final int threadId = thread;
+
+                futures.add(executor.submit(() -> {
+                    ready.countDown();
+
+                    try {
+                        if (!start.await(5, TimeUnit.SECONDS)) {
+                            throw new IllegalStateException(
+                                    "Concurrent start timed out");
+                        }
+
+                        for (int i = 0; i < eventsPerThread; i++) {
+                            String event = "DAY68_THREAD_" + threadId + "_EVENT_" + i;
+
+                            assertThrows(
+                                    IllegalStateException.class,
+                                    () -> logger.log(event));
+                        }
+
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError(
+                                "Thread interrupted", e);
+                    }
+
+                    return null;
+                }));
+            }
+
+            assertTrue(
+                    ready.await(5, TimeUnit.SECONDS),
+                    "All threads should be ready");
+
+            start.countDown();
+
+            for (Future<?> future : futures) {
+                future.get(20, TimeUnit.SECONDS);
+            }
+
+        } finally {
+            start.countDown();
+            executor.shutdownNow();
+
+            assertTrue(
+                    executor.awaitTermination(5, TimeUnit.SECONDS),
+                    "Executor should terminate");
+        }
+
+        List<String> events = logger.getEvents();
+
+        assertEquals(expectedEvents, events.size());
+
+        assertEquals(
+                expectedEvents,
+                new HashSet<>(events).size(),
+                "No event should be duplicated");
+
+        for (int threadId = 0; threadId < threadCount; threadId++) {
+            int previousPosition = -1;
+
+            for (int eventId = 0; eventId < eventsPerThread; eventId++) {
+                String expectedEvent = "DAY68_THREAD_" + threadId + "_EVENT_" + eventId;
+
+                int currentPosition = -1;
+
+                for (int position = 0; position < events.size(); position++) {
+                    if (events.get(position).contains(expectedEvent)) {
+                        currentPosition = position;
+                        break;
+                    }
+                }
+
+                assertTrue(
+                        currentPosition > previousPosition,
+                        "Event order was not preserved for thread "
+                                + threadId + ", event " + eventId);
+
+                previousPosition = currentPosition;
+            }
+        }
+    }
+
 }
