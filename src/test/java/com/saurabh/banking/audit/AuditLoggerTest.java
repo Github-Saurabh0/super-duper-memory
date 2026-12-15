@@ -650,4 +650,105 @@ class AuditLoggerTest {
         }
     }
 
+    @Test
+    void shouldKeepExistingSnapshotIsolatedDuringConcurrentLogging()
+            throws Exception {
+
+        int threadCount = 10;
+        int eventsPerThread = 10;
+        int expectedNewEvents = threadCount * eventsPerThread;
+
+        AuditLogger logger = new AuditLogger(() -> {
+            throw new SQLException("Simulated database failure");
+        });
+
+        assertThrows(
+                IllegalStateException.class,
+                () -> logger.log("DAY70_INITIAL_EVENT"));
+
+        List<String> originalSnapshot = logger.getEvents();
+
+        ExecutorService executor = Executors.newFixedThreadPool(threadCount);
+
+        CountDownLatch ready = new CountDownLatch(threadCount);
+        CountDownLatch start = new CountDownLatch(1);
+
+        try {
+            List<Future<?>> futures = new java.util.ArrayList<>();
+
+            for (int thread = 0; thread < threadCount; thread++) {
+                final int threadId = thread;
+
+                futures.add(executor.submit(() -> {
+                    ready.countDown();
+
+                    try {
+                        if (!start.await(5, TimeUnit.SECONDS)) {
+                            throw new IllegalStateException(
+                                    "Concurrent start timed out");
+                        }
+
+                        for (int i = 0; i < eventsPerThread; i++) {
+                            String event = "DAY70_THREAD_" + threadId + "_EVENT_" + i;
+
+                            assertThrows(
+                                    IllegalStateException.class,
+                                    () -> logger.log(event));
+                        }
+
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError(
+                                "Thread interrupted", e);
+                    }
+
+                    return null;
+                }));
+            }
+
+            assertTrue(
+                    ready.await(5, TimeUnit.SECONDS),
+                    "All threads should be ready");
+
+            start.countDown();
+
+            for (Future<?> future : futures) {
+                future.get(20, TimeUnit.SECONDS);
+            }
+
+        } finally {
+            start.countDown();
+            executor.shutdownNow();
+
+            assertTrue(
+                    executor.awaitTermination(5, TimeUnit.SECONDS),
+                    "Executor should terminate");
+        }
+
+        List<String> latestSnapshot = logger.getEvents();
+
+        assertEquals(
+                1,
+                originalSnapshot.size(),
+                "Original snapshot should retain its initial size");
+
+        assertTrue(
+                originalSnapshot.get(0).contains("DAY70_INITIAL_EVENT"),
+                "Original snapshot should retain its initial event");
+
+        assertEquals(
+                expectedNewEvents + 1,
+                latestSnapshot.size(),
+                "Latest snapshot should contain all logged events");
+
+        assertEquals(
+                expectedNewEvents + 1,
+                new HashSet<>(latestSnapshot).size(),
+                "No event should be duplicated");
+
+        assertFalse(
+                originalSnapshot == latestSnapshot,
+                "Each snapshot should be an independent list");
+    }
+
 }
