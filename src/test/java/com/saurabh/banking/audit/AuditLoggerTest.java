@@ -852,4 +852,107 @@ class AuditLoggerTest {
         }
     }
 
+    @Test
+    void shouldMeasureConcurrentAuditLoggingThroughput()
+            throws Exception {
+
+        int threadCount = 20;
+        int eventsPerThread = 50;
+        int expectedEvents = threadCount * eventsPerThread;
+
+        AuditLogger logger = new AuditLogger(() -> {
+            throw new SQLException("Simulated database failure");
+        });
+
+        ExecutorService executor = Executors.newFixedThreadPool(threadCount);
+
+        CountDownLatch ready = new CountDownLatch(threadCount);
+        CountDownLatch start = new CountDownLatch(1);
+
+        long startTime;
+        long endTime;
+
+        try {
+            List<Future<?>> futures = new java.util.ArrayList<>();
+
+            for (int thread = 0; thread < threadCount; thread++) {
+                final int threadId = thread;
+
+                futures.add(executor.submit(() -> {
+                    ready.countDown();
+
+                    try {
+                        if (!start.await(10, TimeUnit.SECONDS)) {
+                            throw new IllegalStateException(
+                                    "Concurrent start timed out");
+                        }
+
+                        for (int i = 0; i < eventsPerThread; i++) {
+                            String event = "DAY72_THREAD_" + threadId + "_EVENT_" + i;
+
+                            assertThrows(
+                                    IllegalStateException.class,
+                                    () -> logger.log(event));
+                        }
+
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError(
+                                "Thread interrupted", e);
+                    }
+
+                    return null;
+                }));
+            }
+
+            assertTrue(
+                    ready.await(10, TimeUnit.SECONDS),
+                    "All threads should be ready");
+
+            startTime = System.nanoTime();
+            start.countDown();
+
+            for (Future<?> future : futures) {
+                future.get(30, TimeUnit.SECONDS);
+            }
+
+            endTime = System.nanoTime();
+
+        } finally {
+            start.countDown();
+            executor.shutdownNow();
+
+            assertTrue(
+                    executor.awaitTermination(10, TimeUnit.SECONDS),
+                    "Executor should terminate");
+        }
+
+        List<String> events = logger.getEvents();
+
+        long durationNanos = endTime - startTime;
+        double durationMillis = durationNanos / 1_000_000.0;
+        double eventsPerSecond = expectedEvents / (durationNanos / 1_000_000_000.0);
+
+        assertEquals(
+                expectedEvents,
+                events.size(),
+                "All events should be retained");
+
+        assertEquals(
+                expectedEvents,
+                new HashSet<>(events).size(),
+                "No duplicate events should exist");
+
+        System.out.printf(
+                "%nDAY72 PERFORMANCE BENCHMARK%n" +
+                        "Threads: %d%n" +
+                        "Total events: %d%n" +
+                        "Duration: %.2f ms%n" +
+                        "Throughput: %.2f events/second%n",
+                threadCount,
+                expectedEvents,
+                durationMillis,
+                eventsPerSecond);
+    }
+
 }
