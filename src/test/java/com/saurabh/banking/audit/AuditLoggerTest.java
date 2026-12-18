@@ -20,6 +20,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
+
 import static org.junit.jupiter.api.Assertions.*;
 
 class AuditLoggerTest {
@@ -943,8 +944,8 @@ class AuditLoggerTest {
                 new HashSet<>(events).size(),
                 "No duplicate events should exist");
 
-        System.out.printf(
-                "%nDAY72 PERFORMANCE BENCHMARK%n" +
+        System.err.printf(
+                "%nDAY73 PERFORMANCE BENCHMARK%n" +
                         "Threads: %d%n" +
                         "Total events: %d%n" +
                         "Duration: %.2f ms%n" +
