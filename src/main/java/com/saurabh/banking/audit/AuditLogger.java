@@ -10,7 +10,7 @@ import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.time.LocalDateTime;
 import java.util.List;
-import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ConcurrentLinkedQueue;
 
 
 public class AuditLogger {
@@ -20,7 +20,8 @@ public class AuditLogger {
             VALUES (?, ?)
             """;
 
-    private final CopyOnWriteArrayList<String> events = new CopyOnWriteArrayList<>();
+    private final ConcurrentLinkedQueue<String> events =
+        new ConcurrentLinkedQueue<>();
 
     private final ConnectionProvider connectionProvider;
 
