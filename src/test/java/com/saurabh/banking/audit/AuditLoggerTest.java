@@ -10,6 +10,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.List;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
@@ -19,7 +20,6 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
-
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -954,6 +954,130 @@ class AuditLoggerTest {
                 expectedEvents,
                 durationMillis,
                 eventsPerSecond);
+    }
+
+    @Test
+    void shouldKeepSnapshotImmutableDuringConcurrentLogging() {
+        AuditLogger logger = new AuditLogger(
+                () -> {
+                    throw new SQLException("Simulated database failure");
+                });
+
+        try {
+            logger.log("INITIAL_EVENT");
+        } catch (IllegalStateException expected) {
+            // Database failure is expected.
+        }
+
+        List<String> snapshot = logger.getEvents();
+
+        ExecutorService executor = Executors.newFixedThreadPool(10);
+
+        try {
+            List<Future<?>> futures = new ArrayList<>();
+
+            for (int i = 0; i < 10; i++) {
+                final int threadId = i;
+
+                futures.add(executor.submit(() -> {
+                    for (int j = 0; j < 20; j++) {
+                        try {
+                            logger.log(
+                                    "THREAD_" + threadId + "_EVENT_" + j);
+                        } catch (IllegalStateException expected) {
+                            // Database failure is expected.
+                        }
+                    }
+                }));
+            }
+
+            for (Future<?> future : futures) {
+                future.get(10, TimeUnit.SECONDS);
+            }
+
+            assertEquals(1, snapshot.size());
+            assertTrue(snapshot.get(0).contains("INITIAL_EVENT"));
+
+            assertThrows(
+                    UnsupportedOperationException.class,
+                    () -> snapshot.add("EXTERNAL_EVENT"));
+
+            assertEquals(201, logger.getEvents().size());
+
+        } catch (Exception e) {
+            throw new AssertionError(
+                    "Concurrent snapshot test failed", e);
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void shouldMaintainSnapshotIsolationAcrossMultipleConcurrentReaders() {
+        AuditLogger logger = new AuditLogger(
+                () -> {
+                    throw new SQLException("Simulated database failure");
+                });
+
+        ExecutorService executor = Executors.newFixedThreadPool(8);
+
+        try {
+            List<Future<?>> writers = new ArrayList<>();
+
+            for (int i = 0; i < 4; i++) {
+                final int writerId = i;
+
+                writers.add(executor.submit(() -> {
+                    for (int j = 0; j < 25; j++) {
+                        try {
+                            logger.log("WRITER_" + writerId + "_EVENT_" + j);
+                        } catch (IllegalStateException expected) {
+                            // Database failure is expected.
+                        }
+                    }
+                }));
+            }
+
+            List<Future<?>> readers = new ArrayList<>();
+
+            for (int i = 0; i < 4; i++) {
+                readers.add(executor.submit(() -> {
+                    for (int j = 0; j < 25; j++) {
+                        List<String> snapshot = logger.getEvents();
+
+                        assertNotNull(snapshot);
+                        assertEquals(
+                                snapshot.size(),
+                                new HashSet<>(snapshot).size());
+
+                        assertThrows(
+                                UnsupportedOperationException.class,
+                                () -> snapshot.add("INVALID_EVENT"));
+                    }
+                }));
+            }
+
+            for (Future<?> future : writers) {
+                future.get(15, TimeUnit.SECONDS);
+            }
+
+            for (Future<?> future : readers) {
+                future.get(15, TimeUnit.SECONDS);
+            }
+
+            List<String> finalSnapshot = logger.getEvents();
+
+            assertEquals(100, finalSnapshot.size());
+            assertEquals(
+                    100,
+                    new HashSet<>(finalSnapshot).size());
+
+        } catch (Exception e) {
+            throw new AssertionError(
+                    "Concurrent reader snapshot test failed", e);
+        } finally {
+            executor.shutdownNow();
+        }
     }
 
 }
