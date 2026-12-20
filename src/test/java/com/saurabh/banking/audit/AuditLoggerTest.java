@@ -1080,4 +1080,168 @@ class AuditLoggerTest {
         }
     }
 
+    @Test
+    void shouldPreserveEventOrderingForEachThreadDuringConcurrentLogging() {
+        int threadCount = 10;
+        int eventsPerThread = 50;
+        int totalEvents = threadCount * eventsPerThread;
+
+        AuditLogger logger = new AuditLogger(
+                () -> {
+                    throw new SQLException("Simulated database failure");
+                });
+
+        ExecutorService executor = Executors.newFixedThreadPool(threadCount);
+        CountDownLatch startLatch = new CountDownLatch(1);
+
+        try {
+            List<Future<?>> futures = new ArrayList<>();
+
+            for (int i = 0; i < threadCount; i++) {
+                final int threadId = i;
+
+                futures.add(executor.submit(() -> {
+                    try {
+                        startLatch.await();
+
+                        for (int j = 0; j < eventsPerThread; j++) {
+                            try {
+                                logger.log(
+                                        "THREAD_" + threadId + "_EVENT_" + j);
+                            } catch (IllegalStateException expected) {
+                                // Database failure is expected.
+                            }
+                        }
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError(e);
+                    }
+                }));
+            }
+
+            startLatch.countDown();
+
+            for (Future<?> future : futures) {
+                future.get(20, TimeUnit.SECONDS);
+            }
+
+            List<String> events = logger.getEvents();
+
+            assertEquals(totalEvents, events.size());
+
+            assertEquals(
+                    totalEvents,
+                    new HashSet<>(events).size(),
+                    "Duplicate events should not exist");
+
+            for (int threadId = 0; threadId < threadCount; threadId++) {
+                int previousIndex = -1;
+
+                for (int eventNumber = 0; eventNumber < eventsPerThread; eventNumber++) {
+
+                    String expectedEvent = "THREAD_" + threadId + "_EVENT_" + eventNumber;
+
+                    int currentIndex = -1;
+
+                    for (int index = 0; index < events.size(); index++) {
+                        if (events.get(index).contains(expectedEvent)) {
+                            currentIndex = index;
+                            break;
+                        }
+                    }
+
+                    assertTrue(
+                            currentIndex > previousIndex,
+                            "Event order is incorrect for thread " + threadId);
+
+                    previousIndex = currentIndex;
+                }
+            }
+
+        } catch (Exception e) {
+            throw new AssertionError(
+                    "Concurrent event ordering test failed", e);
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void shouldMaintainDataIntegrityDuringHighVolumeConcurrentLogging() {
+        int threadCount = 20;
+        int eventsPerThread = 100;
+        int totalEvents = threadCount * eventsPerThread;
+
+        AuditLogger logger = new AuditLogger(
+                () -> {
+                    throw new SQLException("Simulated database failure");
+                });
+
+        ExecutorService executor = Executors.newFixedThreadPool(threadCount);
+        CountDownLatch startLatch = new CountDownLatch(1);
+
+        try {
+            List<Future<?>> futures = new ArrayList<>();
+
+            for (int i = 0; i < threadCount; i++) {
+                final int threadId = i;
+
+                futures.add(executor.submit(() -> {
+                    try {
+                        startLatch.await();
+
+                        for (int j = 0; j < eventsPerThread; j++) {
+                            try {
+                                logger.log(
+                                        "HIGH_VOLUME_THREAD_" + threadId
+                                                + "_EVENT_" + j);
+                            } catch (IllegalStateException expected) {
+                                // Database failure is expected.
+                            }
+                        }
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError(e);
+                    }
+                }));
+            }
+
+            startLatch.countDown();
+
+            for (Future<?> future : futures) {
+                future.get(30, TimeUnit.SECONDS);
+            }
+
+            List<String> events = logger.getEvents();
+
+            assertEquals(totalEvents, events.size());
+
+            Set<String> uniqueEvents = new HashSet<>(events);
+
+            assertEquals(
+                    totalEvents,
+                    uniqueEvents.size(),
+                    "Duplicate events detected");
+
+            for (int threadId = 0; threadId < threadCount; threadId++) {
+                for (int eventNumber = 0; eventNumber < eventsPerThread; eventNumber++) {
+
+                    String expectedEvent = "HIGH_VOLUME_THREAD_" + threadId
+                            + "_EVENT_" + eventNumber;
+
+                    assertTrue(
+                            events.stream().anyMatch(
+                                    event -> event.contains(expectedEvent)),
+                            "Missing event: " + expectedEvent);
+                }
+            }
+
+        } catch (Exception e) {
+            throw new AssertionError(
+                    "High-volume concurrent logging test failed", e);
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
 }
