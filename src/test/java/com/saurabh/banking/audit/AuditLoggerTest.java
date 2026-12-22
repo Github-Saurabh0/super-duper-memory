@@ -19,11 +19,11 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
 import java.lang.reflect.Proxy;
-
 
 class AuditLoggerTest {
 
@@ -1245,98 +1245,193 @@ class AuditLoggerTest {
             executor.shutdownNow();
         }
     }
+
     @Test
-void shouldRecoverDatabasePersistenceAfterConnectionFailure() {
-    AtomicInteger connectionAttempts = new AtomicInteger();
-    List<String> persistedEvents = new ArrayList<>();
+    void shouldRecoverDatabasePersistenceAfterConnectionFailure() {
+        AtomicInteger connectionAttempts = new AtomicInteger();
+        List<String> persistedEvents = new ArrayList<>();
 
-    AuditLogger logger = new AuditLogger(() -> {
-        int attempt = connectionAttempts.incrementAndGet();
+        AuditLogger logger = new AuditLogger(() -> {
+            int attempt = connectionAttempts.incrementAndGet();
 
-        if (attempt == 1) {
-            throw new SQLException("Simulated database connection failure");
-        }
+            if (attempt == 1) {
+                throw new SQLException("Simulated database connection failure");
+            }
 
-        return createMockConnection(persistedEvents);
-    });
+            return createMockConnection(persistedEvents);
+        });
 
-    assertThrows(
-            IllegalStateException.class,
-            () -> logger.log("FIRST_EVENT"));
+        assertThrows(
+                IllegalStateException.class,
+                () -> logger.log("FIRST_EVENT"));
 
-    assertEquals(1, logger.getEvents().size());
-    assertTrue(logger.getEvents().get(0).contains("FIRST_EVENT"));
+        assertEquals(1, logger.getEvents().size());
+        assertTrue(logger.getEvents().get(0).contains("FIRST_EVENT"));
 
-    assertDoesNotThrow(() -> logger.log("SECOND_EVENT"));
+        assertDoesNotThrow(() -> logger.log("SECOND_EVENT"));
 
-    assertEquals(2, logger.getEvents().size());
-    assertEquals(1, persistedEvents.size());
-    assertTrue(persistedEvents.get(0).contains("SECOND_EVENT"));
-    assertEquals(2, connectionAttempts.get());
-}
+        assertEquals(2, logger.getEvents().size());
+        assertEquals(1, persistedEvents.size());
+        assertTrue(persistedEvents.get(0).contains("SECOND_EVENT"));
+        assertEquals(2, connectionAttempts.get());
+    }
 
-private Connection createMockConnection(List<String> persistedEvents) {
-    return (Connection) Proxy.newProxyInstance(
-            Connection.class.getClassLoader(),
-            new Class<?>[]{Connection.class},
-            (proxy, method, args) -> {
-                if ("prepareStatement".equals(method.getName())) {
-                    String[] eventMessage = new String[1];
+    private Connection createMockConnection(List<String> persistedEvents) {
+        return (Connection) Proxy.newProxyInstance(
+                Connection.class.getClassLoader(),
+                new Class<?>[] { Connection.class },
+                (proxy, method, args) -> {
+                    if ("prepareStatement".equals(method.getName())) {
+                        String[] eventMessage = new String[1];
 
-                    return Proxy.newProxyInstance(
-                            PreparedStatement.class.getClassLoader(),
-                            new Class<?>[]{PreparedStatement.class},
-                            (statementProxy, statementMethod, statementArgs) -> {
-                                if ("setString".equals(statementMethod.getName())
-                                        && (int) statementArgs[0] == 1) {
-                                    eventMessage[0] = (String) statementArgs[1];
-                                } else if ("executeUpdate".equals(statementMethod.getName())) {
-                                    persistedEvents.add(eventMessage[0]);
-                                    return 1;
-                                }
-                                return null;
-                            });
-                }
-                return null;
-            });
-}
-@Test
-void shouldRetainFailedEventsAndPersistSubsequentSuccessfulEvents() {
-    AtomicInteger connectionAttempts = new AtomicInteger();
-    List<String> persistedEvents = new ArrayList<>();
+                        return Proxy.newProxyInstance(
+                                PreparedStatement.class.getClassLoader(),
+                                new Class<?>[] { PreparedStatement.class },
+                                (statementProxy, statementMethod, statementArgs) -> {
+                                    if ("setString".equals(statementMethod.getName())
+                                            && (int) statementArgs[0] == 1) {
+                                        eventMessage[0] = (String) statementArgs[1];
+                                    } else if ("executeUpdate".equals(statementMethod.getName())) {
+                                        persistedEvents.add(eventMessage[0]);
+                                        return 1;
+                                    }
+                                    return null;
+                                });
+                    }
+                    return null;
+                });
+    }
 
-    AuditLogger logger = new AuditLogger(() -> {
-        int attempt = connectionAttempts.incrementAndGet();
+    @Test
+    void shouldRetainFailedEventsAndPersistSubsequentSuccessfulEvents() {
+        AtomicInteger connectionAttempts = new AtomicInteger();
+        List<String> persistedEvents = new ArrayList<>();
 
-        if (attempt <= 2) {
-            throw new SQLException("Simulated database failure");
-        }
+        AuditLogger logger = new AuditLogger(() -> {
+            int attempt = connectionAttempts.incrementAndGet();
 
-        return createMockConnection(persistedEvents);
-    });
+            if (attempt <= 2) {
+                throw new SQLException("Simulated database failure");
+            }
 
-    assertThrows(
-            IllegalStateException.class,
-            () -> logger.log("FAILED_EVENT_1"));
+            return createMockConnection(persistedEvents);
+        });
 
-    assertThrows(
-            IllegalStateException.class,
-            () -> logger.log("FAILED_EVENT_2"));
+        assertThrows(
+                IllegalStateException.class,
+                () -> logger.log("FAILED_EVENT_1"));
 
-    assertDoesNotThrow(
-            () -> logger.log("SUCCESSFUL_EVENT"));
+        assertThrows(
+                IllegalStateException.class,
+                () -> logger.log("FAILED_EVENT_2"));
 
-    List<String> events = logger.getEvents();
+        assertDoesNotThrow(
+                () -> logger.log("SUCCESSFUL_EVENT"));
 
-    assertEquals(3, events.size());
-    assertTrue(events.get(0).contains("FAILED_EVENT_1"));
-    assertTrue(events.get(1).contains("FAILED_EVENT_2"));
-    assertTrue(events.get(2).contains("SUCCESSFUL_EVENT"));
+        List<String> events = logger.getEvents();
 
-    assertEquals(1, persistedEvents.size());
-    assertTrue(persistedEvents.get(0).contains("SUCCESSFUL_EVENT"));
+        assertEquals(3, events.size());
+        assertTrue(events.get(0).contains("FAILED_EVENT_1"));
+        assertTrue(events.get(1).contains("FAILED_EVENT_2"));
+        assertTrue(events.get(2).contains("SUCCESSFUL_EVENT"));
 
-    assertEquals(3, connectionAttempts.get());
-}
+        assertEquals(1, persistedEvents.size());
+        assertTrue(persistedEvents.get(0).contains("SUCCESSFUL_EVENT"));
+
+        assertEquals(3, connectionAttempts.get());
+    }
+
+    @Test
+    void shouldCloseDatabaseResourcesWhenAuditPersistenceFails() {
+        AtomicBoolean connectionClosed = new AtomicBoolean(false);
+        AtomicBoolean statementClosed = new AtomicBoolean(false);
+
+        Connection connection = (Connection) Proxy.newProxyInstance(
+                Connection.class.getClassLoader(),
+                new Class<?>[] { Connection.class },
+                (proxy, method, args) -> {
+                    if ("prepareStatement".equals(method.getName())) {
+                        return Proxy.newProxyInstance(
+                                PreparedStatement.class.getClassLoader(),
+                                new Class<?>[] { PreparedStatement.class },
+                                (statementProxy, statementMethod, statementArgs) -> {
+                                    if ("executeUpdate".equals(statementMethod.getName())) {
+                                        throw new SQLException("Simulated insert failure");
+                                    }
+
+                                    if ("close".equals(statementMethod.getName())) {
+                                        statementClosed.set(true);
+                                        return null;
+                                    }
+
+                                    return null;
+                                });
+                    }
+
+                    if ("close".equals(method.getName())) {
+                        connectionClosed.set(true);
+                        return null;
+                    }
+
+                    return null;
+                });
+
+        AuditLogger logger = new AuditLogger(() -> connection);
+
+        IllegalStateException exception = assertThrows(
+                IllegalStateException.class,
+                () -> logger.log("RESOURCE_CLEANUP_FAILURE_EVENT"));
+
+        assertEquals("Failed to persist audit event", exception.getMessage());
+        assertTrue(exception.getCause() instanceof SQLException);
+
+        assertTrue(statementClosed.get(),
+                "PreparedStatement should be closed after persistence failure");
+
+        assertTrue(connectionClosed.get(),
+                "Connection should be closed after persistence failure");
+
+        assertEquals(1, logger.getEvents().size());
+        assertTrue(logger.getEvents().get(0)
+                .contains("RESOURCE_CLEANUP_FAILURE_EVENT"));
+    }
+
+    @Test
+    void shouldCloseConnectionWhenStatementCreationFails() {
+        AtomicBoolean connectionClosed = new AtomicBoolean(false);
+
+        Connection connection = (Connection) Proxy.newProxyInstance(
+                Connection.class.getClassLoader(),
+                new Class<?>[] { Connection.class },
+                (proxy, method, args) -> {
+                    if ("prepareStatement".equals(method.getName())) {
+                        throw new SQLException("Simulated statement creation failure");
+                    }
+
+                    if ("close".equals(method.getName())) {
+                        connectionClosed.set(true);
+                        return null;
+                    }
+
+                    return null;
+                });
+
+        AuditLogger logger = new AuditLogger(() -> connection);
+
+        IllegalStateException exception = assertThrows(
+                IllegalStateException.class,
+                () -> logger.log("STATEMENT_CREATION_FAILURE_EVENT"));
+
+        assertEquals("Failed to persist audit event", exception.getMessage());
+        assertTrue(exception.getCause() instanceof SQLException);
+
+        assertTrue(
+                connectionClosed.get(),
+                "Connection should close when statement creation fails");
+
+        assertEquals(1, logger.getEvents().size());
+        assertTrue(
+                logger.getEvents().get(0).contains("STATEMENT_CREATION_FAILURE_EVENT"));
+    }
 
 }
