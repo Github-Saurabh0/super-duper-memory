@@ -21,9 +21,9 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-
 import static org.junit.jupiter.api.Assertions.*;
 import java.lang.reflect.Proxy;
+import java.sql.Timestamp;
 
 class AuditLoggerTest {
 
@@ -1433,5 +1433,127 @@ class AuditLoggerTest {
         assertTrue(
                 logger.getEvents().get(0).contains("STATEMENT_CREATION_FAILURE_EVENT"));
     }
+
+    @Test
+    void shouldBindCorrectParametersWhenPersistingAuditEvent() {
+        AtomicBoolean eventParameterBound = new AtomicBoolean(false);
+        AtomicBoolean timestampParameterBound = new AtomicBoolean(false);
+        AtomicBoolean insertExecuted = new AtomicBoolean(false);
+
+        String[] capturedEvent = new String[1];
+        Timestamp[] capturedTimestamp = new Timestamp[1];
+
+        Connection connection = (Connection) Proxy.newProxyInstance(
+                Connection.class.getClassLoader(),
+                new Class<?>[] { Connection.class },
+                (proxy, method, args) -> {
+                    if ("prepareStatement".equals(method.getName())) {
+                        return Proxy.newProxyInstance(
+                                PreparedStatement.class.getClassLoader(),
+                                new Class<?>[] { PreparedStatement.class },
+                                (statementProxy, statementMethod, statementArgs) -> {
+
+                                    if ("setString".equals(statementMethod.getName())) {
+                                        assertEquals(1, statementArgs[0]);
+                                        capturedEvent[0] = (String) statementArgs[1];
+                                        eventParameterBound.set(true);
+                                        return null;
+                                    }
+
+                                    if ("setTimestamp".equals(statementMethod.getName())) {
+                                        assertEquals(2, statementArgs[0]);
+                                        capturedTimestamp[0] = (Timestamp) statementArgs[1];
+                                        timestampParameterBound.set(true);
+                                        return null;
+                                    }
+
+                                    if ("executeUpdate".equals(statementMethod.getName())) {
+                                        insertExecuted.set(true);
+                                        return 1;
+                                    }
+
+                                    return null;
+                                });
+                    }
+
+                    return null;
+                });
+
+        AuditLogger logger = new AuditLogger(() -> connection);
+
+        logger.log("PARAMETER_BINDING_TEST");
+
+        assertTrue(eventParameterBound.get());
+        assertTrue(timestampParameterBound.get());
+        assertTrue(insertExecuted.get());
+
+        assertNotNull(capturedEvent[0]);
+        assertTrue(capturedEvent[0].contains("PARAMETER_BINDING_TEST"));
+
+        assertNotNull(capturedTimestamp[0]);
+        assertEquals(capturedEvent[0], logger.getEvents().get(0));
+    }
+
+@Test
+void shouldPreserveBoundParametersWhenInsertExecutionFails() {
+    AtomicBoolean eventParameterBound = new AtomicBoolean(false);
+    AtomicBoolean timestampParameterBound = new AtomicBoolean(false);
+
+    String[] capturedEvent = new String[1];
+    Timestamp[] capturedTimestamp = new Timestamp[1];
+
+    Connection connection = (Connection) Proxy.newProxyInstance(
+            Connection.class.getClassLoader(),
+            new Class<?>[]{Connection.class},
+            (proxy, method, args) -> {
+                if ("prepareStatement".equals(method.getName())) {
+                    return Proxy.newProxyInstance(
+                            PreparedStatement.class.getClassLoader(),
+                            new Class<?>[]{PreparedStatement.class},
+                            (statementProxy, statementMethod, statementArgs) -> {
+
+                                if ("setString".equals(statementMethod.getName())) {
+                                    assertEquals(1, statementArgs[0]);
+                                    capturedEvent[0] = (String) statementArgs[1];
+                                    eventParameterBound.set(true);
+                                    return null;
+                                }
+
+                                if ("setTimestamp".equals(statementMethod.getName())) {
+                                    assertEquals(2, statementArgs[0]);
+                                    capturedTimestamp[0] = (Timestamp) statementArgs[1];
+                                    timestampParameterBound.set(true);
+                                    return null;
+                                }
+
+                                if ("executeUpdate".equals(statementMethod.getName())) {
+                                    throw new SQLException("Simulated insert execution failure");
+                                }
+
+                                return null;
+                            });
+                }
+
+                return null;
+            });
+
+    AuditLogger logger = new AuditLogger(() -> connection);
+
+    IllegalStateException exception = assertThrows(
+            IllegalStateException.class,
+            () -> logger.log("INSERT_EXECUTION_FAILURE_EVENT"));
+
+    assertEquals("Failed to persist audit event", exception.getMessage());
+    assertTrue(exception.getCause() instanceof SQLException);
+
+    assertTrue(eventParameterBound.get());
+    assertTrue(timestampParameterBound.get());
+
+    assertTrue(capturedEvent[0].contains("INSERT_EXECUTION_FAILURE_EVENT"));
+    assertNotNull(capturedTimestamp[0]);
+
+    assertEquals(1, logger.getEvents().size());
+    assertEquals(capturedEvent[0], logger.getEvents().get(0));
+}
 
 }
