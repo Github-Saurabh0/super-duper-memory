@@ -24,6 +24,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.junit.jupiter.api.Assertions.*;
 import java.lang.reflect.Proxy;
 import java.sql.Timestamp;
+import java.time.LocalDateTime;
 
 class AuditLoggerTest {
 
@@ -1494,66 +1495,188 @@ class AuditLoggerTest {
         assertEquals(capturedEvent[0], logger.getEvents().get(0));
     }
 
-@Test
-void shouldPreserveBoundParametersWhenInsertExecutionFails() {
-    AtomicBoolean eventParameterBound = new AtomicBoolean(false);
-    AtomicBoolean timestampParameterBound = new AtomicBoolean(false);
+    @Test
+    void shouldPreserveBoundParametersWhenInsertExecutionFails() {
+        AtomicBoolean eventParameterBound = new AtomicBoolean(false);
+        AtomicBoolean timestampParameterBound = new AtomicBoolean(false);
 
-    String[] capturedEvent = new String[1];
-    Timestamp[] capturedTimestamp = new Timestamp[1];
+        String[] capturedEvent = new String[1];
+        Timestamp[] capturedTimestamp = new Timestamp[1];
 
-    Connection connection = (Connection) Proxy.newProxyInstance(
-            Connection.class.getClassLoader(),
-            new Class<?>[]{Connection.class},
-            (proxy, method, args) -> {
-                if ("prepareStatement".equals(method.getName())) {
-                    return Proxy.newProxyInstance(
-                            PreparedStatement.class.getClassLoader(),
-                            new Class<?>[]{PreparedStatement.class},
-                            (statementProxy, statementMethod, statementArgs) -> {
+        Connection connection = (Connection) Proxy.newProxyInstance(
+                Connection.class.getClassLoader(),
+                new Class<?>[] { Connection.class },
+                (proxy, method, args) -> {
+                    if ("prepareStatement".equals(method.getName())) {
+                        return Proxy.newProxyInstance(
+                                PreparedStatement.class.getClassLoader(),
+                                new Class<?>[] { PreparedStatement.class },
+                                (statementProxy, statementMethod, statementArgs) -> {
 
-                                if ("setString".equals(statementMethod.getName())) {
-                                    assertEquals(1, statementArgs[0]);
-                                    capturedEvent[0] = (String) statementArgs[1];
-                                    eventParameterBound.set(true);
+                                    if ("setString".equals(statementMethod.getName())) {
+                                        assertEquals(1, statementArgs[0]);
+                                        capturedEvent[0] = (String) statementArgs[1];
+                                        eventParameterBound.set(true);
+                                        return null;
+                                    }
+
+                                    if ("setTimestamp".equals(statementMethod.getName())) {
+                                        assertEquals(2, statementArgs[0]);
+                                        capturedTimestamp[0] = (Timestamp) statementArgs[1];
+                                        timestampParameterBound.set(true);
+                                        return null;
+                                    }
+
+                                    if ("executeUpdate".equals(statementMethod.getName())) {
+                                        throw new SQLException("Simulated insert execution failure");
+                                    }
+
                                     return null;
-                                }
+                                });
+                    }
 
-                                if ("setTimestamp".equals(statementMethod.getName())) {
-                                    assertEquals(2, statementArgs[0]);
-                                    capturedTimestamp[0] = (Timestamp) statementArgs[1];
-                                    timestampParameterBound.set(true);
+                    return null;
+                });
+
+        AuditLogger logger = new AuditLogger(() -> connection);
+
+        IllegalStateException exception = assertThrows(
+                IllegalStateException.class,
+                () -> logger.log("INSERT_EXECUTION_FAILURE_EVENT"));
+
+        assertEquals("Failed to persist audit event", exception.getMessage());
+        assertTrue(exception.getCause() instanceof SQLException);
+
+        assertTrue(eventParameterBound.get());
+        assertTrue(timestampParameterBound.get());
+
+        assertTrue(capturedEvent[0].contains("INSERT_EXECUTION_FAILURE_EVENT"));
+        assertNotNull(capturedTimestamp[0]);
+
+        assertEquals(1, logger.getEvents().size());
+        assertEquals(capturedEvent[0], logger.getEvents().get(0));
+    }
+
+    @Test
+    void shouldPersistTimestampConsistentWithAuditEvent() {
+        String[] capturedEvent = new String[1];
+        Timestamp[] capturedTimestamp = new Timestamp[1];
+
+        Connection connection = (Connection) Proxy.newProxyInstance(
+                Connection.class.getClassLoader(),
+                new Class<?>[] { Connection.class },
+                (proxy, method, args) -> {
+                    if ("prepareStatement".equals(method.getName())) {
+                        return Proxy.newProxyInstance(
+                                PreparedStatement.class.getClassLoader(),
+                                new Class<?>[] { PreparedStatement.class },
+                                (statementProxy, statementMethod, statementArgs) -> {
+
+                                    if ("setString".equals(statementMethod.getName())
+                                            && (int) statementArgs[0] == 1) {
+                                        capturedEvent[0] = (String) statementArgs[1];
+                                    }
+
+                                    if ("setTimestamp".equals(statementMethod.getName())
+                                            && (int) statementArgs[0] == 2) {
+                                        capturedTimestamp[0] = (Timestamp) statementArgs[1];
+                                    }
+
+                                    if ("executeUpdate".equals(statementMethod.getName())) {
+                                        return 1;
+                                    }
+
                                     return null;
-                                }
+                                });
+                    }
 
-                                if ("executeUpdate".equals(statementMethod.getName())) {
-                                    throw new SQLException("Simulated insert execution failure");
-                                }
+                    return null;
+                });
 
-                                return null;
-                            });
-                }
+        AuditLogger logger = new AuditLogger(() -> connection);
 
-                return null;
-            });
+        logger.log("TIMESTAMP_CONSISTENCY_TEST");
 
-    AuditLogger logger = new AuditLogger(() -> connection);
+        assertNotNull(capturedEvent[0]);
+        assertNotNull(capturedTimestamp[0]);
 
-    IllegalStateException exception = assertThrows(
-            IllegalStateException.class,
-            () -> logger.log("INSERT_EXECUTION_FAILURE_EVENT"));
+        assertTrue(capturedEvent[0].contains("TIMESTAMP_CONSISTENCY_TEST"));
 
-    assertEquals("Failed to persist audit event", exception.getMessage());
-    assertTrue(exception.getCause() instanceof SQLException);
+        String timestampText = capturedEvent[0].substring(
+                1, capturedEvent[0].indexOf("]"));
 
-    assertTrue(eventParameterBound.get());
-    assertTrue(timestampParameterBound.get());
+        LocalDateTime eventTimestamp = LocalDateTime.parse(timestampText);
 
-    assertTrue(capturedEvent[0].contains("INSERT_EXECUTION_FAILURE_EVENT"));
-    assertNotNull(capturedTimestamp[0]);
+        assertEquals(
+                Timestamp.valueOf(eventTimestamp),
+                capturedTimestamp[0],
+                "Database timestamp should match the timestamp in the audit event");
 
-    assertEquals(1, logger.getEvents().size());
-    assertEquals(capturedEvent[0], logger.getEvents().get(0));
-}
+        assertEquals(capturedEvent[0], logger.getEvents().get(0));
+    }
+
+    @Test
+    void shouldGenerateIndependentTimestampsForMultipleAuditEvents() {
+        List<Timestamp> capturedTimestamps = new ArrayList<>();
+        List<String> capturedEvents = new ArrayList<>();
+
+        Connection connection = (Connection) Proxy.newProxyInstance(
+                Connection.class.getClassLoader(),
+                new Class<?>[] { Connection.class },
+                (proxy, method, args) -> {
+                    if ("prepareStatement".equals(method.getName())) {
+                        return Proxy.newProxyInstance(
+                                PreparedStatement.class.getClassLoader(),
+                                new Class<?>[] { PreparedStatement.class },
+                                (statementProxy, statementMethod, statementArgs) -> {
+
+                                    if ("setString".equals(statementMethod.getName())
+                                            && (int) statementArgs[0] == 1) {
+                                        capturedEvents.add((String) statementArgs[1]);
+                                    }
+
+                                    if ("setTimestamp".equals(statementMethod.getName())
+                                            && (int) statementArgs[0] == 2) {
+                                        capturedTimestamps.add((Timestamp) statementArgs[1]);
+                                    }
+
+                                    if ("executeUpdate".equals(statementMethod.getName())) {
+                                        return 1;
+                                    }
+
+                                    return null;
+                                });
+                    }
+
+                    return null;
+                });
+
+        AuditLogger logger = new AuditLogger(() -> connection);
+
+        logger.log("FIRST_TIMESTAMP_EVENT");
+        logger.log("SECOND_TIMESTAMP_EVENT");
+
+        assertEquals(2, capturedEvents.size());
+        assertEquals(2, capturedTimestamps.size());
+
+        assertTrue(capturedEvents.get(0).contains("FIRST_TIMESTAMP_EVENT"));
+        assertTrue(capturedEvents.get(1).contains("SECOND_TIMESTAMP_EVENT"));
+
+        assertNotNull(capturedTimestamps.get(0));
+        assertNotNull(capturedTimestamps.get(1));
+
+        for (int i = 0; i < capturedEvents.size(); i++) {
+            String timestampText = capturedEvents.get(i).substring(
+                    1, capturedEvents.get(i).indexOf("]"));
+
+            LocalDateTime eventTimestamp = LocalDateTime.parse(timestampText);
+
+            assertEquals(
+                    Timestamp.valueOf(eventTimestamp),
+                    capturedTimestamps.get(i));
+        }
+
+        assertEquals(2, logger.getEvents().size());
+    }
 
 }
