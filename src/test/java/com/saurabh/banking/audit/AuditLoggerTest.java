@@ -1681,127 +1681,123 @@ class AuditLoggerTest {
         assertEquals(2, logger.getEvents().size());
     }
 
-    
-@Test
-void shouldMaintainTimestampConsistencyDuringConcurrentLogging() {
-    int threadCount = 10;
-    int eventsPerThread = 20;
-    int totalEvents = threadCount * eventsPerThread;
+    @Test
+    void shouldMaintainTimestampConsistencyDuringConcurrentLogging() {
+        int threadCount = 10;
+        int eventsPerThread = 20;
+        int totalEvents = threadCount * eventsPerThread;
 
-    List<String> persistedEvents =
-            Collections.synchronizedList(new ArrayList<>());
+        List<String> persistedEvents = Collections.synchronizedList(new ArrayList<>());
 
-    Map<String, Timestamp> persistedRecords =
-            new ConcurrentHashMap<>();
+        Map<String, Timestamp> persistedRecords = new ConcurrentHashMap<>();
 
-    Connection connection = (Connection) Proxy.newProxyInstance(
-            Connection.class.getClassLoader(),
-            new Class<?>[]{Connection.class},
-            (proxy, method, args) -> {
-                if ("prepareStatement".equals(method.getName())) {
-                    String[] eventMessage = new String[1];
-                    Timestamp[] eventTimestamp = new Timestamp[1];
+        Connection connection = (Connection) Proxy.newProxyInstance(
+                Connection.class.getClassLoader(),
+                new Class<?>[] { Connection.class },
+                (proxy, method, args) -> {
+                    if ("prepareStatement".equals(method.getName())) {
+                        String[] eventMessage = new String[1];
+                        Timestamp[] eventTimestamp = new Timestamp[1];
 
-                    return Proxy.newProxyInstance(
-                            PreparedStatement.class.getClassLoader(),
-                            new Class<?>[]{PreparedStatement.class},
-                            (statementProxy, statementMethod, statementArgs) -> {
+                        return Proxy.newProxyInstance(
+                                PreparedStatement.class.getClassLoader(),
+                                new Class<?>[] { PreparedStatement.class },
+                                (statementProxy, statementMethod, statementArgs) -> {
 
-                                if ("setString".equals(statementMethod.getName())
-                                        && (int) statementArgs[0] == 1) {
-                                    eventMessage[0] = (String) statementArgs[1];
-                                }
+                                    if ("setString".equals(statementMethod.getName())
+                                            && (int) statementArgs[0] == 1) {
+                                        eventMessage[0] = (String) statementArgs[1];
+                                    }
 
-                                if ("setTimestamp".equals(statementMethod.getName())
-                                        && (int) statementArgs[0] == 2) {
-                                    eventTimestamp[0] = (Timestamp) statementArgs[1];
-                                }
+                                    if ("setTimestamp".equals(statementMethod.getName())
+                                            && (int) statementArgs[0] == 2) {
+                                        eventTimestamp[0] = (Timestamp) statementArgs[1];
+                                    }
 
-                                if ("executeUpdate".equals(statementMethod.getName())) {
-                                    persistedEvents.add(eventMessage[0]);
-                                    persistedRecords.put(
-                                            eventMessage[0], eventTimestamp[0]);
-                                    return 1;
-                                }
+                                    if ("executeUpdate".equals(statementMethod.getName())) {
+                                        persistedEvents.add(eventMessage[0]);
+                                        persistedRecords.put(
+                                                eventMessage[0], eventTimestamp[0]);
+                                        return 1;
+                                    }
 
-                                return null;
-                            });
-                }
-
-                return null;
-            });
-
-    AuditLogger logger = new AuditLogger(() -> connection);
-
-    ExecutorService executor = Executors.newFixedThreadPool(threadCount);
-    CountDownLatch startLatch = new CountDownLatch(1);
-
-    try {
-        List<Future<?>> futures = new ArrayList<>();
-
-        for (int i = 0; i < threadCount; i++) {
-            final int threadId = i;
-
-            futures.add(executor.submit(() -> {
-                try {
-                    startLatch.await();
-
-                    for (int j = 0; j < eventsPerThread; j++) {
-                        logger.log("CONCURRENT_TIMESTAMP_THREAD_"
-                                + threadId + "_EVENT_" + j);
+                                    return null;
+                                });
                     }
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    throw new AssertionError(e);
-                }
-            }));
-        }
 
-        startLatch.countDown();
+                    return null;
+                });
 
-        for (Future<?> future : futures) {
-            future.get(30, TimeUnit.SECONDS);
-        }
+        AuditLogger logger = new AuditLogger(() -> connection);
 
-        List<String> memoryEvents = logger.getEvents();
+        ExecutorService executor = Executors.newFixedThreadPool(threadCount);
+        CountDownLatch startLatch = new CountDownLatch(1);
 
-        assertEquals(totalEvents, memoryEvents.size());
-        assertEquals(totalEvents, persistedEvents.size());
-        assertEquals(totalEvents, persistedRecords.size());
+        try {
+            List<Future<?>> futures = new ArrayList<>();
 
-        assertEquals(
-                totalEvents,
-                new HashSet<>(persistedEvents).size(),
-                "Duplicate persisted events detected");
+            for (int i = 0; i < threadCount; i++) {
+                final int threadId = i;
 
-        for (String event : persistedEvents) {
-            Timestamp databaseTimestamp = persistedRecords.get(event);
+                futures.add(executor.submit(() -> {
+                    try {
+                        startLatch.await();
 
-            assertNotNull(databaseTimestamp);
+                        for (int j = 0; j < eventsPerThread; j++) {
+                            logger.log("CONCURRENT_TIMESTAMP_THREAD_"
+                                    + threadId + "_EVENT_" + j);
+                        }
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError(e);
+                    }
+                }));
+            }
 
-            String timestampText = event.substring(1, event.indexOf("]"));
-            LocalDateTime eventTimestamp = LocalDateTime.parse(timestampText);
+            startLatch.countDown();
+
+            for (Future<?> future : futures) {
+                future.get(30, TimeUnit.SECONDS);
+            }
+
+            List<String> memoryEvents = logger.getEvents();
+
+            assertEquals(totalEvents, memoryEvents.size());
+            assertEquals(totalEvents, persistedEvents.size());
+            assertEquals(totalEvents, persistedRecords.size());
 
             assertEquals(
-                    Timestamp.valueOf(eventTimestamp),
-                    databaseTimestamp,
-                    "Timestamp mismatch for persisted event: " + event);
-        }
+                    totalEvents,
+                    new HashSet<>(persistedEvents).size(),
+                    "Duplicate persisted events detected");
 
-        for (String event : memoryEvents) {
-            assertTrue(
-                    persistedRecords.containsKey(event),
-                    "Memory event was not persisted: " + event);
-        }
+            for (String event : persistedEvents) {
+                Timestamp databaseTimestamp = persistedRecords.get(event);
 
-    } catch (Exception e) {
-        throw new AssertionError(
-                "Concurrent timestamp consistency test failed", e);
-    } finally {
-        executor.shutdownNow();
+                assertNotNull(databaseTimestamp);
+
+                String timestampText = event.substring(1, event.indexOf("]"));
+                LocalDateTime eventTimestamp = LocalDateTime.parse(timestampText);
+
+                assertEquals(
+                        Timestamp.valueOf(eventTimestamp),
+                        databaseTimestamp,
+                        "Timestamp mismatch for persisted event: " + event);
+            }
+
+            for (String event : memoryEvents) {
+                assertTrue(
+                        persistedRecords.containsKey(event),
+                        "Memory event was not persisted: " + event);
+            }
+
+        } catch (Exception e) {
+            throw new AssertionError(
+                    "Concurrent timestamp consistency test failed", e);
+        } finally {
+            executor.shutdownNow();
+        }
     }
-}
-
 
     @Test
     void shouldPreserveTimestampIntegrityDuringConcurrentDatabaseFailures() {
@@ -1876,6 +1872,154 @@ void shouldMaintainTimestampConsistencyDuringConcurrentLogging() {
         } catch (Exception e) {
             throw new AssertionError(
                     "Concurrent timestamp failure integrity test failed", e);
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void shouldMaintainConcurrentPersistenceOrderingAndDataIntegrity() {
+        int threadCount = 10;
+        int eventsPerThread = 20;
+        int totalEvents = threadCount * eventsPerThread;
+
+        List<String> persistedEvents = Collections.synchronizedList(new ArrayList<>());
+
+        Map<String, Timestamp> persistedRecords = new ConcurrentHashMap<>();
+
+        Connection connection = (Connection) Proxy.newProxyInstance(
+                Connection.class.getClassLoader(),
+                new Class<?>[] { Connection.class },
+                (proxy, method, args) -> {
+                    if ("prepareStatement".equals(method.getName())) {
+                        String[] eventMessage = new String[1];
+                        Timestamp[] eventTimestamp = new Timestamp[1];
+
+                        return Proxy.newProxyInstance(
+                                PreparedStatement.class.getClassLoader(),
+                                new Class<?>[] { PreparedStatement.class },
+                                (statementProxy, statementMethod, statementArgs) -> {
+
+                                    if ("setString".equals(statementMethod.getName())
+                                            && (int) statementArgs[0] == 1) {
+                                        eventMessage[0] = (String) statementArgs[1];
+                                    }
+
+                                    if ("setTimestamp".equals(statementMethod.getName())
+                                            && (int) statementArgs[0] == 2) {
+                                        eventTimestamp[0] = (Timestamp) statementArgs[1];
+                                    }
+
+                                    if ("executeUpdate".equals(statementMethod.getName())) {
+                                        persistedEvents.add(eventMessage[0]);
+                                        persistedRecords.put(
+                                                eventMessage[0],
+                                                eventTimestamp[0]);
+                                        return 1;
+                                    }
+
+                                    return null;
+                                });
+                    }
+
+                    return null;
+                });
+
+        AuditLogger logger = new AuditLogger(() -> connection);
+
+        ExecutorService executor = Executors.newFixedThreadPool(threadCount);
+        CountDownLatch startLatch = new CountDownLatch(1);
+
+        try {
+            List<Future<?>> futures = new ArrayList<>();
+
+            for (int i = 0; i < threadCount; i++) {
+                final int threadId = i;
+
+                futures.add(executor.submit(() -> {
+                    try {
+                        startLatch.await();
+
+                        for (int j = 0; j < eventsPerThread; j++) {
+                            logger.log(
+                                    "PERSISTENCE_ORDER_THREAD_"
+                                            + threadId + "_EVENT_" + j);
+                        }
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError(e);
+                    }
+                }));
+            }
+
+            startLatch.countDown();
+
+            for (Future<?> future : futures) {
+                future.get(30, TimeUnit.SECONDS);
+            }
+
+            List<String> memoryEvents = logger.getEvents();
+
+            assertEquals(totalEvents, memoryEvents.size());
+            assertEquals(totalEvents, persistedEvents.size());
+            assertEquals(totalEvents, persistedRecords.size());
+
+            assertEquals(
+                    totalEvents,
+                    new HashSet<>(persistedEvents).size(),
+                    "Duplicate persisted events detected");
+
+            assertEquals(
+                    new HashSet<>(memoryEvents),
+                    new HashSet<>(persistedEvents),
+                    "Memory and persisted event sets do not match");
+
+            for (String event : persistedEvents) {
+                Timestamp databaseTimestamp = persistedRecords.get(event);
+
+                assertNotNull(databaseTimestamp);
+
+                String timestampText = event.substring(1, event.indexOf("]"));
+
+                LocalDateTime eventTimestamp = LocalDateTime.parse(timestampText);
+
+                assertEquals(
+                        Timestamp.valueOf(eventTimestamp),
+                        databaseTimestamp,
+                        "Timestamp mismatch for event: " + event);
+            }
+
+            for (int threadId = 0; threadId < threadCount; threadId++) {
+                int previousIndex = -1;
+
+                for (int eventNumber = 0; eventNumber < eventsPerThread; eventNumber++) {
+
+                    String expectedEvent = "PERSISTENCE_ORDER_THREAD_"
+                            + threadId + "_EVENT_" + eventNumber;
+
+                    String matchingEvent = persistedEvents.stream()
+                            .filter(event -> event.endsWith(expectedEvent))
+                            .findFirst()
+                            .orElse(null);
+
+                    assertNotNull(
+                            matchingEvent,
+                            "Missing persisted event: " + expectedEvent);
+
+                    int currentIndex = persistedEvents.indexOf(matchingEvent);
+
+                    assertTrue(
+                            currentIndex > previousIndex,
+                            "Per-thread persistence order was not preserved: "
+                                    + expectedEvent);
+
+                    previousIndex = currentIndex;
+                }
+            }
+
+        } catch (Exception e) {
+            throw new AssertionError(
+                    "Concurrent persistence ordering test failed", e);
         } finally {
             executor.shutdownNow();
         }
