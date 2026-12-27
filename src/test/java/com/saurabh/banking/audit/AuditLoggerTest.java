@@ -2025,4 +2025,120 @@ class AuditLoggerTest {
         }
     }
 
+    @Test
+    void shouldMaintainConnectionIsolationAndResourceCleanupDuringConcurrentLogging() {
+        int threadCount = 10;
+        int eventsPerThread = 20;
+        int totalEvents = threadCount * eventsPerThread;
+
+        AtomicInteger connectionAttempts = new AtomicInteger();
+        AtomicInteger connectionCloses = new AtomicInteger();
+        AtomicInteger statementCloses = new AtomicInteger();
+        AtomicInteger persistedEvents = new AtomicInteger();
+
+        Set<Integer> connectionIds = ConcurrentHashMap.newKeySet();
+
+        AuditLogger logger = new AuditLogger(() -> {
+            int connectionId = connectionAttempts.incrementAndGet();
+
+            return (Connection) Proxy.newProxyInstance(
+                    Connection.class.getClassLoader(),
+                    new Class<?>[] { Connection.class },
+                    (proxy, method, args) -> {
+
+                        if ("prepareStatement".equals(method.getName())) {
+                            return Proxy.newProxyInstance(
+                                    PreparedStatement.class.getClassLoader(),
+                                    new Class<?>[] { PreparedStatement.class },
+                                    (statementProxy, statementMethod, statementArgs) -> {
+
+                                        if ("executeUpdate".equals(
+                                                statementMethod.getName())) {
+                                            persistedEvents.incrementAndGet();
+                                            return 1;
+                                        }
+
+                                        if ("close".equals(
+                                                statementMethod.getName())) {
+                                            statementCloses.incrementAndGet();
+                                            return null;
+                                        }
+
+                                        return null;
+                                    });
+                        }
+
+                        if ("close".equals(method.getName())) {
+                            connectionCloses.incrementAndGet();
+                            return null;
+                        }
+
+                        return null;
+                    });
+        });
+
+        ExecutorService executor = Executors.newFixedThreadPool(threadCount);
+        CountDownLatch startLatch = new CountDownLatch(1);
+
+        try {
+            List<Future<?>> futures = new ArrayList<>();
+
+            for (int i = 0; i < threadCount; i++) {
+                final int threadId = i;
+
+                futures.add(executor.submit(() -> {
+                    try {
+                        startLatch.await();
+
+                        for (int j = 0; j < eventsPerThread; j++) {
+                            logger.log(
+                                    "RESOURCE_ISOLATION_THREAD_"
+                                            + threadId + "_EVENT_" + j);
+                        }
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError(e);
+                    }
+                }));
+            }
+
+            startLatch.countDown();
+
+            for (Future<?> future : futures) {
+                future.get(30, TimeUnit.SECONDS);
+            }
+
+            List<String> events = logger.getEvents();
+
+            assertEquals(totalEvents, events.size());
+            assertEquals(totalEvents, connectionAttempts.get());
+            assertEquals(totalEvents, connectionCloses.get());
+            assertEquals(totalEvents, statementCloses.get());
+            assertEquals(totalEvents, persistedEvents.get());
+
+            assertEquals(
+                    totalEvents,
+                    new HashSet<>(events).size(),
+                    "Duplicate audit events detected");
+
+            for (int threadId = 0; threadId < threadCount; threadId++) {
+                for (int eventNumber = 0; eventNumber < eventsPerThread; eventNumber++) {
+
+                    String expectedEvent = "RESOURCE_ISOLATION_THREAD_"
+                            + threadId + "_EVENT_" + eventNumber;
+
+                    assertTrue(
+                            events.stream().anyMatch(event -> event.endsWith(expectedEvent)),
+                            "Missing audit event: " + expectedEvent);
+                }
+            }
+
+        } catch (Exception e) {
+            throw new AssertionError(
+                    "Concurrent connection isolation test failed", e);
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
 }
