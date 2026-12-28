@@ -2141,4 +2141,118 @@ class AuditLoggerTest {
         }
     }
 
+    @Test
+    void shouldRecoverFromConcurrentDatabaseFailuresAndPersistSubsequentEvents() {
+        int threadCount = 10;
+        int eventsPerThread = 20;
+        int totalEvents = threadCount * eventsPerThread;
+        int failureLimit = 100;
+
+        AtomicInteger connectionAttempts = new AtomicInteger();
+        AtomicInteger successfulPersistence = new AtomicInteger();
+
+        AuditLogger logger = new AuditLogger(() -> {
+            int attempt = connectionAttempts.incrementAndGet();
+
+            if (attempt <= failureLimit) {
+                throw new SQLException("Simulated database connection failure");
+            }
+
+            return (Connection) Proxy.newProxyInstance(
+                    Connection.class.getClassLoader(),
+                    new Class<?>[] { Connection.class },
+                    (proxy, method, args) -> {
+                        if ("prepareStatement".equals(method.getName())) {
+                            return Proxy.newProxyInstance(
+                                    PreparedStatement.class.getClassLoader(),
+                                    new Class<?>[] { PreparedStatement.class },
+                                    (statementProxy, statementMethod, statementArgs) -> {
+                                        if ("executeUpdate".equals(
+                                                statementMethod.getName())) {
+                                            successfulPersistence.incrementAndGet();
+                                            return 1;
+                                        }
+
+                                        return null;
+                                    });
+                        }
+
+                        return null;
+                    });
+        });
+
+        ExecutorService executor = Executors.newFixedThreadPool(threadCount);
+        CountDownLatch startLatch = new CountDownLatch(1);
+
+        try {
+            List<Future<?>> futures = new ArrayList<>();
+
+            for (int i = 0; i < threadCount; i++) {
+                final int threadId = i;
+
+                futures.add(executor.submit(() -> {
+                    try {
+                        startLatch.await();
+
+                        for (int j = 0; j < eventsPerThread; j++) {
+                            try {
+                                logger.log(
+                                        "RECOVERY_THREAD_"
+                                                + threadId + "_EVENT_" + j);
+                            } catch (IllegalStateException expected) {
+                                // Initial database failures are expected.
+                            }
+                        }
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError(e);
+                    }
+                }));
+            }
+
+            startLatch.countDown();
+
+            for (Future<?> future : futures) {
+                future.get(30, TimeUnit.SECONDS);
+            }
+
+            List<String> events = logger.getEvents();
+
+            assertEquals(totalEvents, events.size());
+            assertEquals(totalEvents, connectionAttempts.get());
+
+            assertEquals(
+                    totalEvents - failureLimit,
+                    successfulPersistence.get(),
+                    "Unexpected successful persistence count");
+
+            assertEquals(
+                    totalEvents,
+                    new HashSet<>(events).size(),
+                    "Duplicate events detected");
+
+            assertTrue(
+                    connectionAttempts.get() > failureLimit,
+                    "Database recovery was not reached");
+
+            for (int threadId = 0; threadId < threadCount; threadId++) {
+                for (int eventNumber = 0; eventNumber < eventsPerThread; eventNumber++) {
+
+                    String expectedEvent = "RECOVERY_THREAD_"
+                            + threadId + "_EVENT_" + eventNumber;
+
+                    assertTrue(
+                            events.stream().anyMatch(event -> event.endsWith(expectedEvent)),
+                            "Missing retained event: " + expectedEvent);
+                }
+            }
+
+        } catch (Exception e) {
+            throw new AssertionError(
+                    "Concurrent database recovery test failed", e);
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
 }
