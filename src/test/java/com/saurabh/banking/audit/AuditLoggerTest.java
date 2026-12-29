@@ -2255,4 +2255,84 @@ class AuditLoggerTest {
         }
     }
 
+    @Test
+    void shouldRequireExplicitRetryToPersistPreviouslyFailedAuditEvent() {
+        AtomicInteger connectionAttempts = new AtomicInteger();
+        AtomicInteger successfulPersistence = new AtomicInteger();
+
+        AuditLogger logger = new AuditLogger(() -> {
+            int attempt = connectionAttempts.incrementAndGet();
+
+            if (attempt == 1) {
+                throw new SQLException("Temporary database failure");
+            }
+
+            return (Connection) Proxy.newProxyInstance(
+                    Connection.class.getClassLoader(),
+                    new Class<?>[] { Connection.class },
+                    (proxy, method, args) -> {
+                        if ("prepareStatement".equals(method.getName())) {
+                            return Proxy.newProxyInstance(
+                                    PreparedStatement.class.getClassLoader(),
+                                    new Class<?>[] { PreparedStatement.class },
+                                    (statementProxy, statementMethod, statementArgs) -> {
+                                        if ("executeUpdate".equals(
+                                                statementMethod.getName())) {
+                                            successfulPersistence.incrementAndGet();
+                                            return 1;
+                                        }
+
+                                        return null;
+                                    });
+                        }
+
+                        return null;
+                    });
+        });
+
+        String failedEvent = "RETRY_TEST_FAILED_EVENT";
+        String subsequentEvent = "RETRY_TEST_SUBSEQUENT_EVENT";
+
+        assertThrows(
+                IllegalStateException.class,
+                () -> logger.log(failedEvent));
+
+        assertEquals(1, connectionAttempts.get());
+        assertEquals(0, successfulPersistence.get());
+
+        assertTrue(
+                logger.getEvents().stream().anyMatch(
+                        event -> event.endsWith(failedEvent)));
+
+        // A subsequent explicit logging call uses the recovered connection.
+        logger.log(subsequentEvent);
+
+        assertEquals(2, connectionAttempts.get());
+        assertEquals(1, successfulPersistence.get());
+
+        List<String> events = logger.getEvents();
+
+        assertEquals(2, events.size());
+
+        assertTrue(
+                events.stream().anyMatch(
+                        event -> event.endsWith(failedEvent)));
+
+        assertTrue(
+                events.stream().anyMatch(
+                        event -> event.endsWith(subsequentEvent)));
+
+        assertEquals(
+                1,
+                events.stream()
+                        .filter(event -> event.endsWith(failedEvent))
+                        .count());
+
+        assertEquals(
+                1,
+                events.stream()
+                        .filter(event -> event.endsWith(subsequentEvent))
+                        .count());
+    }
+
 }
