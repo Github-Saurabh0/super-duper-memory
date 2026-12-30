@@ -12,7 +12,6 @@ import java.time.LocalDateTime;
 import java.util.List;
 import java.util.concurrent.ConcurrentLinkedQueue;
 
-
 public class AuditLogger {
 
     private static final String INSERT_SQL = """
@@ -20,22 +19,38 @@ public class AuditLogger {
             VALUES (?, ?)
             """;
 
+    private static final int DEFAULT_MAX_RETRIES = 3;
+
     private final ConcurrentLinkedQueue<String> events =
-        new ConcurrentLinkedQueue<>();
+            new ConcurrentLinkedQueue<>();
 
     private final ConnectionProvider connectionProvider;
+    private final int maxRetries;
 
     public AuditLogger() {
-        this(DatabaseConnection::getConnection);
+        this(DatabaseConnection::getConnection, DEFAULT_MAX_RETRIES);
     }
 
     public AuditLogger(ConnectionProvider connectionProvider) {
+        this(connectionProvider, DEFAULT_MAX_RETRIES);
+    }
+
+    public AuditLogger(
+            ConnectionProvider connectionProvider,
+            int maxRetries) {
+
         if (connectionProvider == null) {
             throw new IllegalArgumentException(
                     "Connection provider cannot be null");
         }
 
+        if (maxRetries < 0) {
+            throw new IllegalArgumentException(
+                    "Maximum retries cannot be negative");
+        }
+
         this.connectionProvider = connectionProvider;
+        this.maxRetries = maxRetries;
     }
 
     public void log(String event) {
@@ -50,22 +65,40 @@ public class AuditLogger {
         events.add(message);
         System.out.println(message);
 
-        try (Connection connection = connectionProvider.getConnection();
-                PreparedStatement statement = connection.prepareStatement(INSERT_SQL)) {
+        persistEvent(message, timestamp);
+    }
 
-            statement.setString(1, message);
-            statement.setTimestamp(
-                    2, Timestamp.valueOf(timestamp));
+    private void persistEvent(
+            String message,
+            LocalDateTime timestamp) {
 
-            statement.executeUpdate();
+        SQLException lastException = null;
 
-        } catch (SQLException e) {
-            throw new IllegalStateException(
-                    "Failed to persist audit event", e);
+        for (int attempt = 0; attempt <= maxRetries; attempt++) {
+            try (Connection connection = connectionProvider.getConnection();
+                    PreparedStatement statement =
+                            connection.prepareStatement(INSERT_SQL)) {
+
+                statement.setString(1, message);
+                statement.setTimestamp(
+                        2, Timestamp.valueOf(timestamp));
+
+                statement.executeUpdate();
+                return;
+
+            } catch (SQLException e) {
+                lastException = e;
+            }
         }
+
+        throw new IllegalStateException(
+                "Failed to persist audit event after "
+                        + (maxRetries + 1) + " attempts",
+                lastException);
     }
 
     public List<String> getEvents() {
         return List.copyOf(events);
     }
 }
+
