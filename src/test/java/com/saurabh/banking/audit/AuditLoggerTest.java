@@ -110,7 +110,7 @@ class AuditLoggerTest {
                 () -> logger.log(event));
 
         assertEquals(
-                "Failed to persist audit event after 1 attempts",
+                "Failed to persist audit event",
                 thrown.getMessage());
 
         assertSame(databaseFailure, thrown.getCause());
@@ -1258,7 +1258,7 @@ class AuditLoggerTest {
             int attempt = connectionAttempts.incrementAndGet();
 
             if (attempt == 1) {
-                throw new SQLException("Simulated database connection failure");
+                throw new SQLException("Simulated database connection failure", "08006");
             }
 
             return createMockConnection(persistedEvents);
@@ -1315,7 +1315,7 @@ class AuditLoggerTest {
             int attempt = connectionAttempts.incrementAndGet();
 
             if (attempt <= 4) {
-                throw new SQLException("Simulated database failure");
+                throw new SQLException("Simulated database failure", "08006");
             }
 
             return createMockConnection(persistedEvents);
@@ -1325,7 +1325,7 @@ class AuditLoggerTest {
                 IllegalStateException.class,
                 () -> logger.log("FAILED_EVENT_AFTER_RETRY_EXHAUSTION"));
 
-        assertEquals("Failed to persist audit event after 4 attempts", failure.getMessage());
+        assertEquals("Failed to persist audit event", failure.getMessage());
         assertEquals(4, connectionAttempts.get());
         assertEquals(0, persistedEvents.size());
         assertEquals(1, logger.getEvents().size());
@@ -1380,7 +1380,7 @@ class AuditLoggerTest {
                 IllegalStateException.class,
                 () -> logger.log("RESOURCE_CLEANUP_FAILURE_EVENT"));
 
-        assertEquals("Failed to persist audit event after 1 attempts", exception.getMessage());
+        assertEquals("Failed to persist audit event", exception.getMessage());
         assertTrue(exception.getCause() instanceof SQLException);
 
         assertTrue(statementClosed.get(),
@@ -1420,7 +1420,7 @@ class AuditLoggerTest {
                 IllegalStateException.class,
                 () -> logger.log("STATEMENT_CREATION_FAILURE_EVENT"));
 
-        assertEquals("Failed to persist audit event after 1 attempts", exception.getMessage());
+        assertEquals("Failed to persist audit event", exception.getMessage());
         assertTrue(exception.getCause() instanceof SQLException);
 
         assertTrue(
@@ -1541,7 +1541,7 @@ class AuditLoggerTest {
                 IllegalStateException.class,
                 () -> logger.log("INSERT_EXECUTION_FAILURE_EVENT"));
 
-        assertEquals("Failed to persist audit event after 1 attempts", exception.getMessage());
+        assertEquals("Failed to persist audit event", exception.getMessage());
         assertTrue(exception.getCause() instanceof SQLException);
 
         assertTrue(eventParameterBound.get());
@@ -2150,7 +2150,7 @@ class AuditLoggerTest {
             int attempt = connectionAttempts.incrementAndGet();
 
             if (attempt <= failureLimit) {
-                throw new SQLException("Simulated database connection failure");
+                throw new SQLException("Simulated database connection failure", "08006");
             }
 
             return (Connection) Proxy.newProxyInstance(
@@ -2256,17 +2256,93 @@ class AuditLoggerTest {
 
         AuditLogger logger = new AuditLogger(() -> {
             connectionAttempts.incrementAndGet();
-            throw new SQLException("Simulated persistent database failure");
+            throw new SQLException(
+    "Simulated persistent database failure",
+    "08006"
+);
         }, 1);
 
         IllegalStateException failure = assertThrows(
                 IllegalStateException.class,
                 () -> logger.log("CONFIGURED_RETRY_LIMIT_EVENT"));
 
-        assertEquals("Failed to persist audit event after 2 attempts", failure.getMessage());
+        assertEquals(
+    "Failed to persist audit event",
+    failure.getMessage()
+);
         assertEquals(2, connectionAttempts.get());
         assertEquals(1, logger.getEvents().size());
         assertTrue(logger.getEvents().get(0).endsWith("CONFIGURED_RETRY_LIMIT_EVENT"));
+    }
+
+
+    @Test
+    void shouldRetryTransientSqlFailureAndRecoverSuccessfully() {
+        AtomicInteger connectionAttempts = new AtomicInteger();
+        List<String> persistedEvents = new ArrayList<>();
+
+        AuditLogger logger = new AuditLogger(() -> {
+            int attempt = connectionAttempts.incrementAndGet();
+            if (attempt == 1) {
+                throw new SQLException("Temporary connection failure", "08006");
+            }
+            return createMockConnection(persistedEvents);
+        }, 2);
+
+        assertDoesNotThrow(() -> logger.log("DAY86_TRANSIENT_RECOVERY_EVENT"));
+
+        assertEquals(2, connectionAttempts.get(),
+                "A transient failure should be retried once before succeeding");
+        assertEquals(1, logger.getEvents().size());
+        assertEquals(1, persistedEvents.size());
+        assertTrue(persistedEvents.get(0).contains("DAY86_TRANSIENT_RECOVERY_EVENT"));
+    }
+
+    @Test
+    void shouldNotRetryPermanentSqlFailure() {
+        AtomicInteger connectionAttempts = new AtomicInteger();
+        SQLException permanentFailure =
+                new SQLException("Invalid SQL syntax", "42000");
+
+        AuditLogger logger = new AuditLogger(() -> {
+            connectionAttempts.incrementAndGet();
+            throw permanentFailure;
+        }, 3);
+
+        IllegalStateException thrown = assertThrows(
+                IllegalStateException.class,
+                () -> logger.log("DAY86_PERMANENT_FAILURE_EVENT"));
+
+        assertEquals(1, connectionAttempts.get(),
+                "A permanent SQL failure must not be retried");
+        assertSame(permanentFailure, thrown.getCause());
+        assertEquals("Failed to persist audit event", thrown.getMessage());
+        assertEquals(1, logger.getEvents().size(),
+                "Failed audit event should remain in memory");
+        assertTrue(logger.getEvents().get(0).contains("DAY86_PERMANENT_FAILURE_EVENT"));
+    }
+
+    @Test
+    void shouldRespectMaximumRetryCountForTransientSqlFailures() {
+        AtomicInteger connectionAttempts = new AtomicInteger();
+        SQLException lastFailure = new SQLException(
+                "Temporary database outage", "08006");
+
+        AuditLogger logger = new AuditLogger(() -> {
+            connectionAttempts.incrementAndGet();
+            throw lastFailure;
+        }, 2);
+
+        IllegalStateException thrown = assertThrows(
+                IllegalStateException.class,
+                () -> logger.log("DAY86_TRANSIENT_RETRY_LIMIT_EVENT"));
+
+        assertEquals(3, connectionAttempts.get(),
+                "Two retries means three total attempts");
+        assertSame(lastFailure, thrown.getCause());
+        assertEquals("Failed to persist audit event", thrown.getMessage());
+        assertEquals(1, logger.getEvents().size());
+        assertTrue(logger.getEvents().get(0).contains("DAY86_TRANSIENT_RETRY_LIMIT_EVENT"));
     }
 
 }
