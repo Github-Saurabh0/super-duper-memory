@@ -2345,6 +2345,140 @@ class AuditLoggerTest {
         assertTrue(logger.getEvents().get(0).contains("DAY86_TRANSIENT_RETRY_LIMIT_EVENT"));
     }
 
+    @Test
+void shouldCalculateExponentialRetryBackoffCorrectly() {
+
+    AuditLogger logger = new AuditLogger(
+            () -> {
+                throw new SQLException("Test failure");
+            },
+            3,
+            500,
+            4000,
+            2.0
+    );
+
+    assertEquals(1000, logger.calculateNextRetryDelay(500));
+    assertEquals(2000, logger.calculateNextRetryDelay(1000));
+    assertEquals(4000, logger.calculateNextRetryDelay(2000));
+}
+
+@Test
+void shouldNeverExceedMaximumRetryDelay() {
+
+    AuditLogger logger = new AuditLogger(
+            () -> {
+                throw new SQLException("Test failure");
+            },
+            3,
+            500,
+            4000,
+            2.0
+    );
+
+    assertEquals(4000, logger.calculateNextRetryDelay(2000));
+    assertEquals(4000, logger.calculateNextRetryDelay(4000));
+    assertEquals(4000, logger.calculateNextRetryDelay(5000));
+}
+
+@Test
+void shouldSupportZeroRetryDelay() {
+
+    AuditLogger logger = new AuditLogger(
+            () -> {
+                throw new SQLException("Test failure");
+            },
+            3,
+            0,
+            4000,
+            2.0
+    );
+
+    assertEquals(0, logger.calculateNextRetryDelay(0));
+}
+
+@Test
+void shouldRestoreInterruptStatusWhenRetryIsInterrupted() {
+
+    AtomicInteger connectionAttempts = new AtomicInteger();
+    AtomicBoolean interruptStatusRestored = new AtomicBoolean(false);
+
+    AuditLogger logger = new AuditLogger(
+            () -> {
+                connectionAttempts.incrementAndGet();
+
+                throw new SQLException(
+                        "Simulated connection failure",
+                        "08006"
+                );
+            },
+            3,
+            5000,
+            10000,
+            2.0
+    );
+
+    Thread testThread = new Thread(() -> {
+
+        try {
+            logger.log("INTERRUPTED_RETRY_TEST");
+
+            fail("Expected retry interruption exception");
+
+        } catch (IllegalStateException exception) {
+
+            assertEquals(
+                    "Audit event persistence interrupted",
+                    exception.getMessage()
+            );
+
+            interruptStatusRestored.set(
+                    Thread.currentThread().isInterrupted()
+            );
+        }
+    });
+
+    testThread.start();
+
+    try {
+        long deadline = System.nanoTime()
+                + TimeUnit.SECONDS.toNanos(5);
+
+        while (connectionAttempts.get() == 0
+                && System.nanoTime() < deadline) {
+            Thread.yield();
+        }
+
+        assertEquals(1, connectionAttempts.get());
+
+        testThread.interrupt();
+
+        testThread.join(5000);
+
+        assertFalse(
+                testThread.isAlive(),
+                "Thread should terminate after interruption"
+        );
+
+        assertTrue(
+                interruptStatusRestored.get(),
+                "Interrupt status should be restored"
+        );
+
+        assertEquals(
+                1,
+                connectionAttempts.get(),
+                "No additional retry should occur"
+        );
+
+    } catch (InterruptedException exception) {
+
+        Thread.currentThread().interrupt();
+
+        fail("Test thread was unexpectedly interrupted");
+    }
+}
+
 }
 
 

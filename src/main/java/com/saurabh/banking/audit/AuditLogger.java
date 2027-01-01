@@ -12,6 +12,8 @@ import java.time.LocalDateTime;
 import java.util.List;
 import java.util.concurrent.ConcurrentLinkedQueue;
 
+
+
 public class AuditLogger {
 
     private static final String INSERT_SQL = """
@@ -20,37 +22,92 @@ public class AuditLogger {
             """;
 
     private static final int DEFAULT_MAX_RETRIES = 3;
+    private static final long DEFAULT_INITIAL_RETRY_DELAY_MS = 500;
+private static final long DEFAULT_MAX_RETRY_DELAY_MS = 4_000;
+private static final double DEFAULT_BACKOFF_MULTIPLIER = 2.0;
 
     private final ConcurrentLinkedQueue<String> events = new ConcurrentLinkedQueue<>();
 
     private final ConnectionProvider connectionProvider;
     private final int maxRetries;
+    private final long initialRetryDelayMs;
+private final long maxRetryDelayMs;
+private final double backoffMultiplier;
 
-    public AuditLogger() {
-        this(DatabaseConnection::getConnection, DEFAULT_MAX_RETRIES);
+public AuditLogger() {
+    this(
+            DatabaseConnection::getConnection,
+            DEFAULT_MAX_RETRIES,
+            DEFAULT_INITIAL_RETRY_DELAY_MS,
+            DEFAULT_MAX_RETRY_DELAY_MS,
+            DEFAULT_BACKOFF_MULTIPLIER
+    );
+}
+
+public AuditLogger(ConnectionProvider connectionProvider) {
+    this(
+            connectionProvider,
+            DEFAULT_MAX_RETRIES,
+            DEFAULT_INITIAL_RETRY_DELAY_MS,
+            DEFAULT_MAX_RETRY_DELAY_MS,
+            DEFAULT_BACKOFF_MULTIPLIER
+    );
+}
+
+public AuditLogger(
+        ConnectionProvider connectionProvider,
+        int maxRetries) {
+
+    this(
+            connectionProvider,
+            maxRetries,
+            DEFAULT_INITIAL_RETRY_DELAY_MS,
+            DEFAULT_MAX_RETRY_DELAY_MS,
+            DEFAULT_BACKOFF_MULTIPLIER
+    );
+}
+
+public AuditLogger(
+        ConnectionProvider connectionProvider,
+        int maxRetries,
+        long initialRetryDelayMs,
+        long maxRetryDelayMs,
+        double backoffMultiplier) {
+
+    if (connectionProvider == null) {
+        throw new IllegalArgumentException(
+                "Connection provider cannot be null");
     }
 
-    public AuditLogger(ConnectionProvider connectionProvider) {
-        this(connectionProvider, DEFAULT_MAX_RETRIES);
+    if (maxRetries < 0) {
+        throw new IllegalArgumentException(
+                "Maximum retries cannot be negative");
     }
 
-    public AuditLogger(
-            ConnectionProvider connectionProvider,
-            int maxRetries) {
-
-        if (connectionProvider == null) {
-            throw new IllegalArgumentException(
-                    "Connection provider cannot be null");
-        }
-
-        if (maxRetries < 0) {
-            throw new IllegalArgumentException(
-                    "Maximum retries cannot be negative");
-        }
-
-        this.connectionProvider = connectionProvider;
-        this.maxRetries = maxRetries;
+    if (initialRetryDelayMs < 0 || maxRetryDelayMs < 0) {
+        throw new IllegalArgumentException(
+                "Retry delays cannot be negative");
     }
+
+    if (maxRetryDelayMs < initialRetryDelayMs) {
+        throw new IllegalArgumentException(
+                "Maximum retry delay cannot be less than initial retry delay");
+    }
+
+    if (!Double.isFinite(backoffMultiplier)
+            || backoffMultiplier < 1.0) {
+        throw new IllegalArgumentException(
+                "Backoff multiplier must be finite and at least 1.0");
+    }
+
+    this.connectionProvider = connectionProvider;
+    this.maxRetries = maxRetries;
+    this.initialRetryDelayMs = initialRetryDelayMs;
+    this.maxRetryDelayMs = maxRetryDelayMs;
+    this.backoffMultiplier = backoffMultiplier;
+}
+
+    
 
     public void log(String event) {
         if (event == null || event.isBlank()) {
@@ -72,11 +129,13 @@ public class AuditLogger {
         LocalDateTime timestamp) {
 
     SQLException lastException = null;
+    long retryDelayMs = initialRetryDelayMs;
 
     for (int attempt = 0; attempt <= maxRetries; attempt++) {
+
         try (Connection connection = connectionProvider.getConnection();
-                PreparedStatement statement =
-                        connection.prepareStatement(INSERT_SQL)) {
+             PreparedStatement statement =
+                     connection.prepareStatement(INSERT_SQL)) {
 
             statement.setString(1, message);
             statement.setTimestamp(
@@ -86,17 +145,45 @@ public class AuditLogger {
             return;
 
         } catch (SQLException e) {
+
             lastException = e;
 
-            if (!isTransientFailure(e)) {
+            if (!isTransientFailure(e) || attempt == maxRetries) {
                 break;
             }
+
+            try {
+                Thread.sleep(retryDelayMs);
+            } catch (InterruptedException interruptedException) {
+
+                Thread.currentThread().interrupt();
+
+                throw new IllegalStateException(
+                        "Audit event persistence interrupted",
+                        interruptedException);
+            }
+
+            retryDelayMs = calculateNextRetryDelay(retryDelayMs);
         }
     }
 
     throw new IllegalStateException(
             "Failed to persist audit event",
             lastException);
+}
+
+long calculateNextRetryDelay(long currentDelayMs) {
+
+    if (currentDelayMs >= maxRetryDelayMs) {
+        return maxRetryDelayMs;
+    }
+
+    double nextDelay =
+            currentDelayMs * backoffMultiplier;
+
+    return (long) Math.min(
+            nextDelay,
+            maxRetryDelayMs);
 }
 
     public List<String> getEvents() {
@@ -123,4 +210,5 @@ public class AuditLogger {
             default -> false;
         };
     }
+    
 }
