@@ -1,6 +1,7 @@
 
 package com.saurabh.banking.audit;
 
+import com.saurabh.banking.database.ConnectionProvider;
 import com.saurabh.banking.database.DatabaseConnection;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -2257,9 +2258,8 @@ class AuditLoggerTest {
         AuditLogger logger = new AuditLogger(() -> {
             connectionAttempts.incrementAndGet();
             throw new SQLException(
-    "Simulated persistent database failure",
-    "08006"
-);
+                    "Simulated persistent database failure",
+                    "08006");
         }, 1);
 
         IllegalStateException failure = assertThrows(
@@ -2267,14 +2267,12 @@ class AuditLoggerTest {
                 () -> logger.log("CONFIGURED_RETRY_LIMIT_EVENT"));
 
         assertEquals(
-    "Failed to persist audit event",
-    failure.getMessage()
-);
+                "Failed to persist audit event",
+                failure.getMessage());
         assertEquals(2, connectionAttempts.get());
         assertEquals(1, logger.getEvents().size());
         assertTrue(logger.getEvents().get(0).endsWith("CONFIGURED_RETRY_LIMIT_EVENT"));
     }
-
 
     @Test
     void shouldRetryTransientSqlFailureAndRecoverSuccessfully() {
@@ -2301,8 +2299,7 @@ class AuditLoggerTest {
     @Test
     void shouldNotRetryPermanentSqlFailure() {
         AtomicInteger connectionAttempts = new AtomicInteger();
-        SQLException permanentFailure =
-                new SQLException("Invalid SQL syntax", "42000");
+        SQLException permanentFailure = new SQLException("Invalid SQL syntax", "42000");
 
         AuditLogger logger = new AuditLogger(() -> {
             connectionAttempts.incrementAndGet();
@@ -2346,139 +2343,316 @@ class AuditLoggerTest {
     }
 
     @Test
-void shouldCalculateExponentialRetryBackoffCorrectly() {
+    void shouldCalculateExponentialRetryBackoffCorrectly() {
 
-    AuditLogger logger = new AuditLogger(
-            () -> {
-                throw new SQLException("Test failure");
-            },
-            3,
-            500,
-            4000,
-            2.0
-    );
+        AuditLogger logger = new AuditLogger(
+                () -> {
+                    throw new SQLException("Test failure");
+                },
+                3,
+                500,
+                4000,
+                2.0);
 
-    assertEquals(1000, logger.calculateNextRetryDelay(500));
-    assertEquals(2000, logger.calculateNextRetryDelay(1000));
-    assertEquals(4000, logger.calculateNextRetryDelay(2000));
-}
+        assertEquals(1000, logger.calculateNextRetryDelay(500));
+        assertEquals(2000, logger.calculateNextRetryDelay(1000));
+        assertEquals(4000, logger.calculateNextRetryDelay(2000));
+    }
 
-@Test
-void shouldNeverExceedMaximumRetryDelay() {
+    @Test
+    void shouldNeverExceedMaximumRetryDelay() {
 
-    AuditLogger logger = new AuditLogger(
-            () -> {
-                throw new SQLException("Test failure");
-            },
-            3,
-            500,
-            4000,
-            2.0
-    );
+        AuditLogger logger = new AuditLogger(
+                () -> {
+                    throw new SQLException("Test failure");
+                },
+                3,
+                500,
+                4000,
+                2.0);
 
-    assertEquals(4000, logger.calculateNextRetryDelay(2000));
-    assertEquals(4000, logger.calculateNextRetryDelay(4000));
-    assertEquals(4000, logger.calculateNextRetryDelay(5000));
-}
+        assertEquals(4000, logger.calculateNextRetryDelay(2000));
+        assertEquals(4000, logger.calculateNextRetryDelay(4000));
+        assertEquals(4000, logger.calculateNextRetryDelay(5000));
+    }
 
-@Test
-void shouldSupportZeroRetryDelay() {
+    @Test
+    void shouldSupportZeroRetryDelay() {
 
-    AuditLogger logger = new AuditLogger(
-            () -> {
-                throw new SQLException("Test failure");
-            },
-            3,
-            0,
-            4000,
-            2.0
-    );
+        AuditLogger logger = new AuditLogger(
+                () -> {
+                    throw new SQLException("Test failure");
+                },
+                3,
+                0,
+                4000,
+                2.0);
 
-    assertEquals(0, logger.calculateNextRetryDelay(0));
-}
+        assertEquals(0, logger.calculateNextRetryDelay(0));
+    }
 
-@Test
-void shouldRestoreInterruptStatusWhenRetryIsInterrupted() {
+    @Test
+    void shouldRestoreInterruptStatusWhenRetryIsInterrupted() {
 
-    AtomicInteger connectionAttempts = new AtomicInteger();
-    AtomicBoolean interruptStatusRestored = new AtomicBoolean(false);
+        AtomicInteger connectionAttempts = new AtomicInteger();
+        AtomicBoolean interruptStatusRestored = new AtomicBoolean(false);
 
-    AuditLogger logger = new AuditLogger(
-            () -> {
-                connectionAttempts.incrementAndGet();
+        AuditLogger logger = new AuditLogger(
+                () -> {
+                    connectionAttempts.incrementAndGet();
 
-                throw new SQLException(
-                        "Simulated connection failure",
-                        "08006"
-                );
-            },
-            3,
-            5000,
-            10000,
-            2.0
-    );
+                    throw new SQLException(
+                            "Simulated connection failure",
+                            "08006");
+                },
+                3,
+                5000,
+                10000,
+                2.0);
 
-    Thread testThread = new Thread(() -> {
+        Thread testThread = new Thread(() -> {
+
+            try {
+                logger.log("INTERRUPTED_RETRY_TEST");
+
+                fail("Expected retry interruption exception");
+
+            } catch (IllegalStateException exception) {
+
+                assertEquals(
+                        "Audit event persistence interrupted",
+                        exception.getMessage());
+
+                interruptStatusRestored.set(
+                        Thread.currentThread().isInterrupted());
+            }
+        });
+
+        testThread.start();
 
         try {
-            logger.log("INTERRUPTED_RETRY_TEST");
+            long deadline = System.nanoTime()
+                    + TimeUnit.SECONDS.toNanos(5);
 
-            fail("Expected retry interruption exception");
+            while (connectionAttempts.get() == 0
+                    && System.nanoTime() < deadline) {
+                Thread.yield();
+            }
 
-        } catch (IllegalStateException exception) {
+            assertEquals(1, connectionAttempts.get());
+
+            testThread.interrupt();
+
+            testThread.join(5000);
+
+            assertFalse(
+                    testThread.isAlive(),
+                    "Thread should terminate after interruption");
+
+            assertTrue(
+                    interruptStatusRestored.get(),
+                    "Interrupt status should be restored");
 
             assertEquals(
-                    "Audit event persistence interrupted",
-                    exception.getMessage()
-            );
+                    1,
+                    connectionAttempts.get(),
+                    "No additional retry should occur");
 
-            interruptStatusRestored.set(
-                    Thread.currentThread().isInterrupted()
-            );
+        } catch (InterruptedException exception) {
+
+            Thread.currentThread().interrupt();
+
+            fail("Test thread was unexpectedly interrupted");
         }
-    });
-
-    testThread.start();
-
-    try {
-        long deadline = System.nanoTime()
-                + TimeUnit.SECONDS.toNanos(5);
-
-        while (connectionAttempts.get() == 0
-                && System.nanoTime() < deadline) {
-            Thread.yield();
-        }
-
-        assertEquals(1, connectionAttempts.get());
-
-        testThread.interrupt();
-
-        testThread.join(5000);
-
-        assertFalse(
-                testThread.isAlive(),
-                "Thread should terminate after interruption"
-        );
-
-        assertTrue(
-                interruptStatusRestored.get(),
-                "Interrupt status should be restored"
-        );
-
-        assertEquals(
-                1,
-                connectionAttempts.get(),
-                "No additional retry should occur"
-        );
-
-    } catch (InterruptedException exception) {
-
-        Thread.currentThread().interrupt();
-
-        fail("Test thread was unexpectedly interrupted");
     }
+
+    @Test
+    void shouldTrackMetricsForSuccessfulAuditEvent() {
+        AuditLogger logger = new AuditLogger(
+                () -> createMockConnection(new ArrayList<>()),
+                0,
+                0,
+                0,
+                2.0);
+
+        logger.log("Metrics success test");
+
+        AuditLoggerMetrics.Snapshot metrics = logger.getMetrics();
+
+        assertEquals(1, metrics.totalEvents());
+        assertEquals(1, metrics.totalDatabaseAttempts());
+        assertEquals(1, metrics.successfulEvents());
+        assertEquals(0, metrics.failedEvents());
+        assertEquals(0, metrics.retryAttempts());
+        assertEquals(0, metrics.transientFailures());
+        assertEquals(0, metrics.permanentFailures());
+    }
+
+    @Test
+    void shouldTrackMetricsForSuccessfulRetryAfterTransientFailure() {
+        AtomicInteger attempts = new AtomicInteger();
+        List<String> persistedEvents = new ArrayList<>();
+
+        ConnectionProvider provider = () -> {
+            if (attempts.getAndIncrement() == 0) {
+                throw new SQLException(
+                        "Temporary database failure",
+                        "08006");
+            }
+
+            return createMockConnection(persistedEvents);
+        };
+
+        AuditLogger logger = new AuditLogger(
+                provider,
+                1,
+                0,
+                0,
+                2.0);
+
+        logger.log("Metrics retry test");
+
+        AuditLoggerMetrics.Snapshot metrics = logger.getMetrics();
+
+        assertEquals(1, metrics.totalEvents());
+        assertEquals(2, metrics.totalDatabaseAttempts());
+        assertEquals(1, metrics.successfulEvents());
+        assertEquals(0, metrics.failedEvents());
+        assertEquals(1, metrics.retryAttempts());
+        assertEquals(1, metrics.transientFailures());
+        assertEquals(0, metrics.permanentFailures());
+    }
+
+    @Test
+    void shouldTrackMetricsForPermanentDatabaseFailure() {
+        ConnectionProvider provider = () -> {
+            throw new SQLException(
+                    "Invalid SQL operation",
+                    "42000");
+        };
+
+        AuditLogger logger = new AuditLogger(
+                provider,
+                3,
+                0,
+                0,
+                2.0);
+
+        assertThrows(
+                IllegalStateException.class,
+                () -> logger.log("Metrics permanent failure test"));
+
+        AuditLoggerMetrics.Snapshot metrics = logger.getMetrics();
+
+        assertEquals(1, metrics.totalEvents());
+        assertEquals(1, metrics.totalDatabaseAttempts());
+        assertEquals(0, metrics.successfulEvents());
+        assertEquals(1, metrics.failedEvents());
+        assertEquals(0, metrics.retryAttempts());
+        assertEquals(0, metrics.transientFailures());
+        assertEquals(1, metrics.permanentFailures());
+    }
+
+    @Test
+    void shouldTrackMetricsWhenTransientRetriesAreExhausted() {
+        AtomicInteger attempts = new AtomicInteger();
+
+        ConnectionProvider provider = () -> {
+            attempts.incrementAndGet();
+
+            throw new SQLException(
+                    "Database temporarily unavailable",
+                    "08006");
+        };
+
+        AuditLogger logger = new AuditLogger(
+                provider,
+                2,
+                0,
+                0,
+                2.0);
+
+        assertThrows(
+                IllegalStateException.class,
+                () -> logger.log("Metrics retry exhaustion test"));
+
+        AuditLoggerMetrics.Snapshot metrics = logger.getMetrics();
+
+        assertEquals(1, metrics.totalEvents());
+        assertEquals(3, metrics.totalDatabaseAttempts());
+        assertEquals(0, metrics.successfulEvents());
+        assertEquals(1, metrics.failedEvents());
+        assertEquals(2, metrics.retryAttempts());
+        assertEquals(3, metrics.transientFailures());
+        assertEquals(0, metrics.permanentFailures());
+        assertEquals(3, attempts.get());
+    }
+
+    @Test
+    void shouldMaintainAccurateMetricsDuringConcurrentFailures()
+            throws InterruptedException {
+
+        int threadCount = 10;
+        int eventsPerThread = 20;
+
+        AuditLogger logger = new AuditLogger(
+                () -> {
+                    throw new SQLException(
+                            "Permanent database failure",
+                            "42000");
+                },
+                0,
+                0,
+                0,
+                2.0);
+
+        ExecutorService executor = Executors.newFixedThreadPool(threadCount);
+
+        CountDownLatch startLatch = new CountDownLatch(1);
+        CountDownLatch completionLatch = new CountDownLatch(threadCount);
+
+        for (int i = 0; i < threadCount; i++) {
+            final int threadId = i;
+
+            executor.submit(() -> {
+                try {
+                    startLatch.await();
+
+                    for (int j = 0; j < eventsPerThread; j++) {
+                        try {
+                            logger.log(
+                                    "Concurrent metrics event "
+                                            + threadId + "-" + j);
+                        } catch (IllegalStateException ignored) {
+                            // Expected permanent database failure.
+                        }
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                } finally {
+                    completionLatch.countDown();
+                }
+            });
+        }
+
+        startLatch.countDown();
+
+        assertTrue(completionLatch.await(10, TimeUnit.SECONDS));
+
+        executor.shutdown();
+        assertTrue(executor.awaitTermination(10, TimeUnit.SECONDS));
+
+        AuditLoggerMetrics.Snapshot metrics = logger.getMetrics();
+
+        long expectedEvents = (long) threadCount * eventsPerThread;
+
+        assertEquals(expectedEvents, metrics.totalEvents());
+        assertEquals(expectedEvents, metrics.totalDatabaseAttempts());
+        assertEquals(0, metrics.successfulEvents());
+        assertEquals(expectedEvents, metrics.failedEvents());
+        assertEquals(0, metrics.retryAttempts());
+        assertEquals(0, metrics.transientFailures());
+        assertEquals(expectedEvents, metrics.permanentFailures());
+    }
+    
 }
-
-}
-
-
