@@ -27,6 +27,8 @@ private static final long DEFAULT_MAX_RETRY_DELAY_MS = 4_000;
 private static final double DEFAULT_BACKOFF_MULTIPLIER = 2.0;
 
     private final ConcurrentLinkedQueue<String> events = new ConcurrentLinkedQueue<>();
+    private final AuditLoggerMetrics metrics =
+        new AuditLoggerMetrics();
 
     private final ConnectionProvider connectionProvider;
     private final int maxRetries;
@@ -110,66 +112,81 @@ public AuditLogger(
     
 
     public void log(String event) {
-        if (event == null || event.isBlank()) {
-            throw new IllegalArgumentException(
-                    "Audit event cannot be empty");
-        }
-
-        LocalDateTime timestamp = LocalDateTime.now();
-        String message = "[%s] %s".formatted(timestamp, event);
-
-        events.add(message);
-        System.out.println(message);
-
-        persistEvent(message, timestamp);
+    if (event == null || event.isBlank()) {
+        throw new IllegalArgumentException(
+                "Audit event cannot be empty");
     }
 
-    private void persistEvent(
-        String message,
-        LocalDateTime timestamp) {
+    LocalDateTime timestamp = LocalDateTime.now();
+    String message = "[%s] %s".formatted(timestamp, event);
 
+    events.add(message);
+    metrics.recordEvent();
+
+    System.out.println(message);
+
+    persistEvent(message, timestamp);
+}
+
+    private void persistEvent(String message, LocalDateTime timestamp) {
     SQLException lastException = null;
     long retryDelayMs = initialRetryDelayMs;
 
     for (int attempt = 0; attempt <= maxRetries; attempt++) {
 
+        if (attempt > 0) {
+            metrics.recordRetryAttempt();
+        }
+
+        metrics.recordDatabaseAttempt();
+
         try (Connection connection = connectionProvider.getConnection();
-             PreparedStatement statement =
-                     connection.prepareStatement(INSERT_SQL)) {
+             PreparedStatement statement = connection.prepareStatement(INSERT_SQL)) {
 
             statement.setString(1, message);
-            statement.setTimestamp(
-                    2, Timestamp.valueOf(timestamp));
-
+            statement.setTimestamp(2, Timestamp.valueOf(timestamp));
             statement.executeUpdate();
+
+            metrics.recordSuccessfulEvent();
             return;
 
         } catch (SQLException e) {
-
             lastException = e;
 
-            if (!isTransientFailure(e) || attempt == maxRetries) {
+            boolean transientFailure = isTransientFailure(e);
+
+            if (transientFailure) {
+                metrics.recordTransientFailure();
+            } else {
+                metrics.recordPermanentFailure();
+            }
+
+            if (!transientFailure || attempt == maxRetries) {
                 break;
             }
 
             try {
                 Thread.sleep(retryDelayMs);
             } catch (InterruptedException interruptedException) {
-
                 Thread.currentThread().interrupt();
+                metrics.recordFailedEvent();
 
                 throw new IllegalStateException(
                         "Audit event persistence interrupted",
-                        interruptedException);
+                        interruptedException
+                );
             }
 
             retryDelayMs = calculateNextRetryDelay(retryDelayMs);
         }
     }
 
+    metrics.recordFailedEvent();
+
     throw new IllegalStateException(
             "Failed to persist audit event",
-            lastException);
+            lastException
+    );
 }
 
 long calculateNextRetryDelay(long currentDelayMs) {
@@ -190,6 +207,10 @@ long calculateNextRetryDelay(long currentDelayMs) {
         return List.copyOf(events);
     }
 
+    public AuditLoggerMetrics.Snapshot getMetrics() {
+    return metrics.getSnapshot();
+}
+
     private boolean isTransientFailure(SQLException exception) {
         String sqlState = exception.getSQLState();
 
@@ -209,6 +230,7 @@ long calculateNextRetryDelay(long currentDelayMs) {
                 -> true;
             default -> false;
         };
+        
     }
     
 }
